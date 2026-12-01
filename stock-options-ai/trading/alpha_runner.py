@@ -577,6 +577,65 @@ def scale_buys(buys: list[dict], budget: float, cfg: dict) -> tuple[list[dict], 
     return kept, dropped
 
 
+def sweep_idle_cash(book, current: dict, orders: list[dict], cash_after: float | None,
+                    budget_left: float, equity: float, cfg: dict,
+                    skip: set | frozenset = frozenset()) -> list[dict]:
+    """Buy the names under target with cash the book does not want held.
+
+    Cash is a line of the book like any other: when what is left after this run's
+    orders (`cash_after`) is over the book's cash target by at least the drift band,
+    it is rebalanced. Without this a reserve cut cleared the band on the T-bill sale
+    while the money it freed spread over every other line, each by less than the
+    band, so none of them bought and the proceeds sat in cash.
+
+    The buys go pro rata to how far each name is under its target, never past it,
+    never more than `budget_left` (cash less the buffer, less the run's own buys),
+    and never on a name that already has an order or is in `skip`. A name whose
+    share comes to less than min_trade_usd is left out."""
+    if cash_after is None or not equity:
+        return []
+    band = float(cfg.get("drift_band", 0.02))
+    min_usd = float(cfg.get("min_trade_usd", 50.0))
+    want_cash = float((book.sleeves or {}).get("cash", cfg.get("cash_buffer", 0.01))) * equity
+    excess = float(cash_after) - want_cash
+    if excess < band * equity:
+        return []
+    ordered = {o["symbol"] for o in orders}
+    short = {}
+    for s, tgt in book.dollars.items():
+        if s in ordered or s in skip or tgt <= 0.01:
+            continue
+        gap = float(tgt) - float(current.get(s, 0.0))
+        if gap > 0:
+            short[s] = gap
+    total = sum(short.values())
+    spend = min(excess, max(0.0, float(budget_left)), total)
+    if spend <= 0 or total <= 0:
+        return []
+    k = spend / total
+    out = []
+    for s in sorted(short):
+        n = math.floor(short[s] * k * 100) / 100
+        if n < min_usd:
+            continue
+        out.append({"symbol": s, "side": "buy", "notional": round(n, 2),
+                    "target_usd": round(float(book.dollars[s]), 2),
+                    "current_usd": round(float(current.get(s, 0.0)), 2),
+                    "drift_pct": round(short[s] / equity * 100, 2), "sweep": True})
+    return out
+
+
+def _note_sweep(book, swept: list, executed: bool = False) -> None:
+    """Say on the dashboard when idle cash was put into names under target."""
+    if not swept:
+        return
+    msg = (f"idle cash swept into {len(swept)} names under target "
+           f"({'placed' if executed else 'planned'}): "
+           f"${sum(float(o['notional']) for o in swept):,.0f}")
+    book.notes.append(msg)
+    logger.info(msg)
+
+
 def _note_scaling(book, wanted: list, kept: list, dropped: list, cash: float | None,
                   executed: bool = False) -> None:
     """Say on the dashboard when the buys were cut to fit the cash."""
@@ -764,7 +823,23 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
     planned_cash = None if cash is None else cash + sum(o["notional"] for o in sell_orders)
     planned_buys, dropped = scale_buys(buy_orders, buy_budget(planned_cash, equity, cfg), cfg)
     _note_scaling(book, buy_orders, planned_buys, dropped, cash)
-    orders = sell_orders + planned_buys
+
+    # Idle-cash sweep: cash left over its target by the drift band buys the names
+    # under target (see sweep_idle_cash). Not when a holding went unpriced: the
+    # book does not know that name's size, so it does not know what is spare.
+    sweep_ok = account_ok and not unpriced
+
+    def _sweep(cash_avail: float | None, buys: list[dict]) -> list[dict]:
+        if not sweep_ok or cash_avail is None:
+            return []
+        spent = sum(o["notional"] for o in buys)
+        return sweep_idle_cash(book, current, sell_orders + buy_orders, cash_avail - spent,
+                               buy_budget(cash_avail, equity, cfg) - spent, equity, cfg,
+                               skip=set(sells))
+
+    planned_sweep = _sweep(planned_cash, planned_buys)
+    _note_sweep(book, planned_sweep)
+    orders = sell_orders + planned_buys + planned_sweep
 
     logger.info(
         f"ALPHA [{mode}] equity ${equity:,.0f} · core {book.sleeves['core']*100:.0f}% "
@@ -828,7 +903,9 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
                                "buys funded from the opening cash only")
         exec_buys, dropped = scale_buys(buy_orders, buy_budget(cash_now, equity, cfg), cfg)
         _note_scaling(book, buy_orders, exec_buys, dropped, cash_now, executed=True)
-        for o in exec_buys:
+        exec_sweep = _sweep(cash_now, exec_buys)          # sized on the re-read cash
+        _note_sweep(book, exec_sweep, executed=True)
+        for o in exec_buys + exec_sweep:
             _place(o)
 
     if account_ok:
