@@ -25,6 +25,7 @@ that against live positions (drift band) and runs its own sell-discipline layer.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -65,6 +66,7 @@ class TargetBook:
     styles: dict = field(default_factory=dict)      # symbol -> "value"|"growth"|"quality"|"balanced"
     reserve_frac: float = 0.0                        # BIL sleeve as a fraction of capital
     opportunity_count: int = 0                       # # of "extremely good buys" this cycle
+    opportunity_bar: dict = field(default_factory=dict)   # {"grade", "dcf_upside_pct"} they had to clear
     notes: list = field(default_factory=list)
 
 
@@ -221,6 +223,17 @@ def _conviction(n: RankedName, scheme: str, dcf_tilt: float) -> float:
     return base * tilt
 
 
+def _top_fraction_bar(values: list, pct: float, floor: float) -> float:
+    """The value a name must reach to sit in the top (1 - pct) of `values`, never
+    below `floor`. Ties at the bar pass (callers compare with >=). With no values
+    there is nothing to rank and the floor stands."""
+    if not values:
+        return float(floor)
+    ranked = sorted((float(v) for v in values), reverse=True)
+    k = max(1, math.ceil(round((1.0 - float(pct)) * len(ranked), 9)))
+    return max(float(floor), ranked[min(k, len(ranked)) - 1])
+
+
 def _reserve_fraction(opp_count: int, floor: float, ceiling: float,
                       lean: int, rich: int) -> float:
     """Dynamic reserve size: ceiling when good buys are scarce (≤ lean), floor when
@@ -294,8 +307,10 @@ def build_target(
     reserve_etf = str(c.get("reserve_etf", "BIL")).upper()
     reserve_floor = float(c.get("reserve_floor", 0.03))
     reserve_ceiling = float(c.get("reserve_ceiling", 0.18))
-    opp_score = float(c.get("opportunity_score_min", 72))
-    opp_dcf = float(c.get("opportunity_dcf_min", 35.0))
+    opp_grade_pct = float(c.get("opportunity_grade_pct", 0.90))
+    opp_dcf_pct = float(c.get("opportunity_dcf_pct", 0.75))
+    opp_score_floor = float(c.get("opportunity_score_floor", 60))
+    opp_dcf_floor = float(c.get("opportunity_dcf_floor", 20.0))
     opp_rich = int(c.get("opportunity_rich_count", 12))
     opp_lean = int(c.get("opportunity_lean_count", 3))
 
@@ -325,12 +340,16 @@ def build_target(
     reserved = core_syms | {reserve_etf}
 
     # ── Dynamic reserve size (from the opportunity count over the whole screen) ──
-    opp_count = sum(
-        1 for n in norm
-        if not n.is_etf and n.symbol not in reserved
-        and n.score >= opp_score and n.dcf_trusted and n.dcf_upside >= opp_dcf
-    )
+    # The bars are relative to this screen (top decile by grade, top quartile of
+    # trusted DCF upside by default), floored so a weak screen still finds nothing.
+    screen = [n for n in norm if not n.is_etf and n.symbol not in reserved]
+    grade_bar = _top_fraction_bar([n.score for n in screen], opp_grade_pct, opp_score_floor)
+    dcf_bar = _top_fraction_bar([n.dcf_upside for n in screen if n.dcf_trusted],
+                                opp_dcf_pct, opp_dcf_floor)
+    opp_count = sum(1 for n in screen
+                    if n.score >= grade_bar and n.dcf_trusted and n.dcf_upside >= dcf_bar)
     book.opportunity_count = opp_count
+    book.opportunity_bar = {"grade": round(grade_bar, 2), "dcf_upside_pct": round(dcf_bar, 2)}
     reserve_frac = _reserve_fraction(opp_count, reserve_floor, reserve_ceiling, opp_lean, opp_rich)
     reserve_frac = max(0.0, min(reserve_frac, 1.0 - cash_buffer))
     reserve_present = bool(prices.get(reserve_etf) and prices[reserve_etf] > 0)

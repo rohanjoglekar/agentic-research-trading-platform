@@ -175,6 +175,7 @@ def _book_summary(cfg: dict) -> dict:
         "sleeves": s.get("sleeves", {}),
         "n_holdings": len(s.get("selected", [])),
         "opportunity_count": s.get("opportunity_count"),
+        "opportunity_bar": s.get("opportunity_bar"),
         "reserve_weight": (s.get("reserve") or {}).get("weight"),
         "n_recent_sells": len(s.get("sells", [])),
         "styles": _count_styles(s.get("target", [])),
@@ -223,7 +224,8 @@ def _build_user_prompt(current: dict, perf: dict, book: dict) -> str:
         "\nCURRENT BOOK:\n"
         f"  sleeves: {book.get('sleeves')}\n"
         f"  holdings: {book.get('n_holdings')} names   styles: {book.get('styles')}\n"
-        f"  reserve weight: {book.get('reserve_weight')}   'extremely good buys' available now: {book.get('opportunity_count')}\n"
+        f"  reserve weight: {book.get('reserve_weight')}   'extremely good buys' available now: {book.get('opportunity_count')}"
+        f" (bar this run: {book.get('opportunity_bar')})\n"
         f"  sells last run: {book.get('n_recent_sells')}\n"
         "\nPropose knob changes (or none) to improve active return vs SPY at acceptable "
         "risk, then give a one- or two-sentence rationale. JSON only."

@@ -81,7 +81,7 @@ def test_a_later_edit_to_a_default_still_takes_effect(gov):
     alpha, gcfg, write_history, _ = gov
     write_history(_history(_weekdays(25)))
     ag.run(gcfg)
-    edited = {**alpha, "core_weight": 0.15}                  # owner edits settings.py later
+    edited = {**alpha, "core_weight": 0.15}                  # a later edit to settings.py
     assert settings.load_alpha_policy(edited)["core_weight"] == 0.15
     assert settings.load_alpha_policy(edited)["stop_loss_pct"] == 0.14
 
@@ -90,11 +90,11 @@ def test_earlier_overrides_are_kept_and_defaults_are_dropped(gov):
     alpha, gcfg, write_history, _ = gov
     write_history(_history(_weekdays(25)))
     pinned = {k: settings.ALPHA[k] for k in settings.ALPHA_CLAMPS}   # an old full write
-    pinned.update(core_weight=0.28, opportunity_score_min=80)
+    pinned.update(core_weight=0.28, reserve_ceiling=0.2)
     Path(alpha["policy_path"]).write_text(json.dumps({"knobs": pinned}))
     ag.run(gcfg)
     knobs = json.loads(Path(alpha["policy_path"]).read_text())["knobs"]
-    assert knobs == {"core_weight": 0.28, "opportunity_score_min": 80, "stop_loss_pct": 0.14}
+    assert knobs == {"core_weight": 0.28, "reserve_ceiling": 0.2, "stop_loss_pct": 0.14}
 
 
 # ── window ────────────────────────────────────────────────────────────────────

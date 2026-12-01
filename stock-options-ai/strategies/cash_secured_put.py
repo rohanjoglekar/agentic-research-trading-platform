@@ -25,49 +25,33 @@ def _norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2)))
 
 
-def _norm_div_yield(dy) -> float:
-    """Annual dividend yield as a FRACTION, defensively normalized.
-
-    yfinance has flip-flopped between fraction (0.021) and percent (2.1)
-    across versions, so anything > 0.5 is treated as percent. Clamped to
-    [0, 0.12]; None/NaN -> 0 (a missing yield must never move a score)."""
-    try:
-        q = float(dy)
-    except (TypeError, ValueError):
-        return 0.0
-    if q != q or q < 0:            # NaN or negative
-        return 0.0
-    if q > 0.5:                    # percent form
-        q = q / 100.0
-    return min(q, 0.12)
-
-
 def _bs_pop_short_put(stock_price: float, strike: float, dte: int,
                        iv: Optional[float] = None,
                        delta: Optional[float] = None,
                        otm_pct: float = 0.0,
-                       r: float = 0.045,
-                       q: float = 0.0) -> float:
+                       r: float = 0.045) -> float:
     """
     Probability of profit for a short put.
 
     A short put is profitable if the underlying expires above the breakeven
     price = strike − premium. As a tractable approximation, we use:
         POP ≈ P(S_T > strike) = N(d2)
-    where d2 = (ln(S/K) + (r − q − σ²/2) × T) / (σ × √T)
+    where d2 = (ln(S/K) + (r − σ²/2) × T) / (σ × √T)
 
-    q is the continuous dividend yield: dividends lower the forward price, so
-    ignoring them OVERSTATES a short put's POP on payers. American exercise
-    style does not change this number — P(S_T > K) is a statement about the
-    terminal distribution; early-assignment risk is handled by the rules
-    layer (ITM haircut, assignment chip), not the probability model.
+    There is no dividend term. A dividend lowers the forward price, so this
+    slightly OVERSTATES a short put's POP on a payer, but no data source the
+    scan uses supplies a dividend yield with known units (the 2026-08 term
+    read 0 on every live row and guessed units on everything else). American
+    exercise style does not change this number — P(S_T > K) is a statement
+    about the terminal distribution; early-assignment risk is handled by the
+    rules layer (ITM haircut, assignment chip), not the probability model.
 
     Falls back to (1 − |delta|) if IV unavailable, then to OTM% heuristic.
     """
     if iv is not None and iv > 0 and dte > 0 and stock_price > 0 and strike > 0:
         T = dte / 365.0
         sigma = float(iv)
-        d2 = (math.log(stock_price / strike) + (r - q - 0.5 * sigma * sigma) * T) / (sigma * math.sqrt(T))
+        d2 = (math.log(stock_price / strike) + (r - 0.5 * sigma * sigma) * T) / (sigma * math.sqrt(T))
         return max(0.05, min(0.95, _norm_cdf(d2)))
     if delta is not None:
         # Delta of a short put ≈ −N(−d1). 1−|delta| is the standard practitioner POP.
@@ -86,7 +70,6 @@ def calculate_csp_metrics(
     volume: Optional[int] = None,
     delta: Optional[float] = None,
     iv: Optional[float] = None,
-    dividend_yield: Optional[float] = None,
 ) -> dict:
     """
     Calculates all metrics for a single cash-secured put contract.
@@ -122,9 +105,8 @@ def calculate_csp_metrics(
     otm_pct = (stock_price - strike) / stock_price  # positive = OTM put
 
     # Probability of profit: full Black-Scholes if IV available, else delta, else heuristic
-    q = _norm_div_yield(dividend_yield)
     pop = _bs_pop_short_put(stock_price, strike, dte, iv=iv, delta=delta,
-                            otm_pct=otm_pct, q=q)
+                            otm_pct=otm_pct)
 
     # Expected P&L at expiry (risk-neutral, closed form): premium − E[(K − S_T)⁺],
     # with E[(K − S_T)⁺] = K·N(−d2) − S·e^{rT}·N(−d1) (undiscounted BS put payoff).
@@ -136,9 +118,9 @@ def calculate_csp_metrics(
     if iv is not None and iv > 0 and dte > 0 and stock_price > 0 and strike > 0:
         _T = dte / 365.0
         _sig = float(iv)
-        _d1 = (math.log(stock_price / strike) + (0.045 - q + 0.5 * _sig * _sig) * _T) / (_sig * math.sqrt(_T))
+        _d1 = (math.log(stock_price / strike) + (0.045 + 0.5 * _sig * _sig) * _T) / (_sig * math.sqrt(_T))
         _d2 = _d1 - _sig * math.sqrt(_T)
-        exp_assign_loss = strike * _norm_cdf(-_d2) - stock_price * math.exp((0.045 - q) * _T) * _norm_cdf(-_d1)
+        exp_assign_loss = strike * _norm_cdf(-_d2) - stock_price * math.exp(0.045 * _T) * _norm_cdf(-_d1)
         ev_per_contract = (premium - max(0.0, exp_assign_loss)) * 100
 
     # Liquidity score (0-100)
@@ -210,7 +192,6 @@ def scan_csps_for_stock(
     expiration: str,
     dte: int,
     screener_score: float = 50,
-    dividend_yield: Optional[float] = None,
 ) -> list:
     """
     Scans an options chain and returns a list of valid CSP opportunities.
@@ -259,7 +240,6 @@ def scan_csps_for_stock(
             ask=ask,
             dte=dte,
             open_interest=oi,
-            dividend_yield=dividend_yield,
             volume=vol,
             delta=delta,
             iv=iv,

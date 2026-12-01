@@ -169,7 +169,6 @@ class RecommendationAgent:
             "annualized_return_pct": "Ann. %",
             "breakeven": "Breakeven",
             "downside_buffer_pct": "Buffer %",
-            "iv_rank": "IV Rank",
             "open_interest": "OI",
             "spread_pct": "Spread %",
             "days_to_earnings": "Earnings Days",

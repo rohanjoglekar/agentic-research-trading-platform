@@ -12,9 +12,25 @@ with A-tier fundamentals. That's the whole point.
 """
 
 from typing import Optional
+
+import pandas as pd
+
 from config.settings import (
     TARGETS, FLAG_MULTIPLIERS, SCORE_WEIGHTS_BY_REGIME, CC_SCORE_WEIGHTS_BY_REGIME,
 )
+
+
+def none_if_missing(value):
+    """None for a missing value (None, NaN, NaT, pd.NA), the value otherwise.
+
+    The screener builds its frame from rows where only some names have a given
+    number, and pandas fills the gaps with NaN. NaN gets past an ``is not None``
+    test and then fails every threshold, so an unknown value landed in the
+    worst bucket instead of the neutral one. Scorers call this once, at the top.
+    """
+    if value is None or not pd.api.types.is_scalar(value):
+        return value
+    return None if pd.isna(value) else value
 
 
 def _recent_spike_penalty(
@@ -66,10 +82,48 @@ def _recent_spike_penalty(
     return min(penalty, 30), reasons
 
 
+def stock_risk_flags(*, short_float=None, revenue_growth=None, debt_to_equity=None,
+                     current_ratio=None, days_to_earnings=None, above_ma200=None,
+                     rsi_14=None, profit_margin=None) -> list:
+    """The stock-level risk flags, built one way for the live scan and the replay.
+
+    The screener stores them on each candidate (``risk_flags``), the options
+    agent adds them to every trade's own flags, and composite_trade_score turns
+    each into a haircut through _flag_multiplier: earnings within 30 days x0.75,
+    revenue declining x0.88, below the 200-day average x0.92, any other x0.92.
+    An unknown input raises no flag.
+    """
+    short_float, revenue_growth = none_if_missing(short_float), none_if_missing(revenue_growth)
+    debt_to_equity, current_ratio = none_if_missing(debt_to_equity), none_if_missing(current_ratio)
+    days_to_earnings, above_ma200 = none_if_missing(days_to_earnings), none_if_missing(above_ma200)
+    rsi_14, profit_margin = none_if_missing(rsi_14), none_if_missing(profit_margin)
+    flags = []
+    if short_float is not None and short_float > 0.20:
+        flags.append(f"High short interest ({short_float:.0%})")
+    if revenue_growth is not None and revenue_growth < -0.15:
+        flags.append("Revenue declining >15%")
+    if debt_to_equity is not None and debt_to_equity > 3.0:
+        flags.append(f"High D/E ratio ({debt_to_equity:.1f})")
+    if current_ratio is not None and current_ratio < 1.0:
+        flags.append(f"Current ratio below 1 ({current_ratio:.2f})")
+    if days_to_earnings is not None and 0 <= days_to_earnings <= 30:
+        flags.append(f"Earnings in {int(days_to_earnings)} days")
+    if above_ma200 is not None and not above_ma200:
+        flags.append("Below 200-day MA (downtrend)")
+    if rsi_14 is not None:
+        if rsi_14 > 75:
+            flags.append(f"Overbought (RSI {rsi_14:.0f})")
+        elif rsi_14 < 30:
+            flags.append(f"Oversold (RSI {rsi_14:.0f})")
+    if profit_margin is not None and profit_margin < -0.20:
+        flags.append("Deeply unprofitable")
+    return flags
+
+
 def _flag_multiplier(flag: str) -> float:
     """Map a flag string to its multiplier (default 0.92 = 8% haircut)."""
     f = flag.lower()
-    if "earnings in" in f or "earnings within" in f:
+    if "earnings in" in f:
         return FLAG_MULTIPLIERS["earnings"]
     if "wide spread" in f:
         return FLAG_MULTIPLIERS["wide_spread"]
@@ -79,10 +133,6 @@ def _flag_multiplier(flag: str) -> float:
         return FLAG_MULTIPLIERS["itm"]
     if "locks in loss" in f:
         return FLAG_MULTIPLIERS["locks_loss"]
-    if "bankruptcy" in f:
-        return FLAG_MULTIPLIERS["bankruptcy"]
-    if "dilut" in f:
-        return FLAG_MULTIPLIERS["dilution"]
     if "declining" in f:
         return FLAG_MULTIPLIERS["declining"]
     if "below 200" in f:
@@ -122,6 +172,14 @@ def composite_trade_score(
     via ETF_BLOCKLIST. Ad-hoc ETF lookups in the dashboard bypass the
     blocklist and still call this with regular weights.
     """
+    # An unknown input is None from here on, whatever shape it arrived in.
+    iv_rank = none_if_missing(iv_rank)
+    days_to_earnings = none_if_missing(days_to_earnings)
+    rsi_14 = none_if_missing(rsi_14)
+    drawdown_from_52w_high = none_if_missing(drawdown_from_52w_high)
+    recent_30d_return_pct = none_if_missing(recent_30d_return_pct)
+    downside_buffer_pct = none_if_missing(downside_buffer_pct)
+
     # ─── Component Scores ─────────────────────────────────────────────────
     max_return = TARGETS["monthly_return_max_score"] * 100
     target_return = TARGETS["monthly_return_target"] * 100

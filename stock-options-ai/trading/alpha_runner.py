@@ -858,6 +858,7 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
                     "weight": round(book.reserve_frac, 4),
                     "floor": cfg.get("reserve_floor"), "ceiling": cfg.get("reserve_ceiling")},
         "opportunity_count": book.opportunity_count,
+        "opportunity_bar": book.opportunity_bar,       # grade / trusted DCF upside a buy had to clear
         "selected": book.selected,
         "target": [
             {"symbol": s, "weight": round(book.weights.get(s, 0.0), 4),

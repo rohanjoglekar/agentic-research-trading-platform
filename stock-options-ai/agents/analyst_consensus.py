@@ -14,11 +14,16 @@ just not above comparable Buy names. Thresholds live in
 """
 from __future__ import annotations
 
+import threading
 from typing import Optional
 
 from loguru import logger
 
 from config.settings import ANALYST_CONSENSUS as CFG
+
+# yfinance can hang indefinitely (data/market_regime.py measured it on 0.2.40),
+# so every consensus fetch runs under the same wall-clock bound.
+_YF_TIMEOUT_SEC = 10.0
 
 _LABELS = {
     "strong_buy": "Strong Buy", "buy": "Buy", "outperform": "Buy",
@@ -115,19 +120,45 @@ def _summary(label, n, target, upside, thin=False) -> str:
     return s
 
 
-def fetch(symbol: str, price: Optional[float] = None, yf_client=None) -> dict:
+def _bounded_info(client, symbol: str):
+    """``client.get_stock_info(symbol)`` under a hard wall-clock bound, or None
+    if it did not return in time. A DAEMON thread, as in data/market_regime.py:
+    an executor worker is joined at interpreter exit, so a fetch that never
+    returns would hang the scan's exit instead of one consensus lookup."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["info"] = client.get_stock_info(symbol)
+        except Exception as e:          # handed back to the caller's handler
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(_YF_TIMEOUT_SEC)
+    if t.is_alive():
+        return None
+    if "error" in box:
+        raise box["error"]
+    return box.get("info") or {}
+
+
+def fetch(symbol: str, price: Optional[float], yf_client) -> dict:
     """Fetch consensus for ``symbol`` from yfinance and build the signal.
 
-    Reuses a passed ``yf_client`` (cached) when available. Returns a neutral
-    signal on any error.
+    ``yf_client`` is the scan's cached YFinanceClient: no other client the
+    scan has carries the analyst fields. Returns a neutral signal on any
+    error. A lookup that outlives _YF_TIMEOUT_SEC also returns a neutral
+    signal, marked ``timed_out`` so the caller can stop asking.
     """
     try:
-        if yf_client is None:
-            # Without a client that carries analyst fields (the scan passes a
-            # YFinanceClient), this path has price only and the signal stays neutral.
-            from data.alpaca_options_client import AlpacaOptionsClient
-            yf_client = AlpacaOptionsClient()
-        info = yf_client.get_stock_info(symbol) or {}
+        info = _bounded_info(yf_client, symbol)
+        if info is None:
+            logger.warning(f"[analyst_consensus] {symbol}: yfinance hung "
+                           f">{_YF_TIMEOUT_SEC:.0f}s — neutral")
+            sig = consensus_signal(None, None, 0, price)
+            sig["timed_out"] = True
+            return sig
         return consensus_signal(
             recommendation=info.get("recommendation"),
             analyst_target=info.get("analyst_target"),

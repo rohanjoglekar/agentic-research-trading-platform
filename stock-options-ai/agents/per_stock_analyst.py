@@ -57,11 +57,18 @@ _LOCAL_SEARCH_SYSTEM = (
 def group_by_stock(df: pd.DataFrame, num_stocks: int = 20, strikes_per_stock: int = 5) -> list[dict]:
     """Collapse a flat ranked DataFrame into ``num_stocks`` unique tickers.
 
-    Stock ranking: best Final Score per ticker (defines top-20 stocks).
-    Within a stock: strikes are sorted by **POP descending** so the user
-    sees the *least-likely-to-be-assigned* strike first. The 2% monthly
-    floor is already enforced upstream — at this point every row meets the
-    return target, so safety is the operative axis.
+    One contract speaks for each stock: its best-scoring strike. It is listed
+    first, it is the one the trader sells, and the stock's ``best_score``,
+    ``best_rating`` (which sizes the trade) and the POP in its rank all come
+    from it. The other strikes follow by score, ties by POP. Stocks are
+    ordered by that best score.
+
+    Until 2026-11 the strikes were listed by POP, so the header showed one
+    contract's score and rating above a different contract, the trader sized
+    the listed strike by another strike's rating, and the rank multiplied one
+    contract's score by another's POP. The put-selling replay
+    (backtests/csp_universe) trades each stock's best-scoring put, so the
+    trader now sells the contract the replay evaluates.
     """
     if df.empty:
         return []
@@ -84,29 +91,29 @@ def group_by_stock(df: pd.DataFrame, num_stocks: int = 20, strikes_per_stock: in
     df = df.copy()
     df["_pop_norm"] = df["POP"].apply(_pop) if "POP" in df.columns else 0.5
 
-    # Stock-level ordering: best Final Score per ticker
-    by_score = df.sort_values("Final Score", ascending=False)
+    # Best score first, the higher POP first between equal scores. A stable
+    # sort keeps the incoming order for full ties.
+    by_score = df.sort_values(["Final Score", "_pop_norm"], ascending=[False, False],
+                              kind="mergesort")
     seen: set[str] = set()
     out: list[dict] = []
     for sym in by_score["Ticker"]:
         if sym in seen:
             continue
         seen.add(sym)
-        # Within this ticker: pick the strikes_per_stock highest-POP rows
-        sub = (df[df["Ticker"] == sym]
-               .sort_values("_pop_norm", ascending=False)
+        sub = (by_score[by_score["Ticker"] == sym]
                .head(strikes_per_stock)
                .drop(columns=["_pop_norm"])
                .reset_index(drop=True))
-        best = sub.iloc[0]  # the "safest" strike, by design
+        best = sub.iloc[0]  # the listed, traded and rated strike
         strikes = sub.to_dict("records")
         _sec = best["Sector"] if "Sector" in sub.columns else None
         sector = _sec if (isinstance(_sec, str) and _sec and _sec.lower() != "nan") else "Unknown"
         out.append({
             "symbol": sym,
             "sector": sector,
-            "best_score": float(by_score[by_score["Ticker"] == sym].iloc[0]["Final Score"]),
-            "best_rating": by_score[by_score["Ticker"] == sym].iloc[0].get("Rating", "?"),
+            "best_score": float(best["Final Score"]),
+            "best_rating": best.get("Rating", "?"),
             "current_price": float(best["Price"]) if "Price" in best.index else None,
             "strikes": strikes,
         })
@@ -365,9 +372,17 @@ def analyze_top_stocks(stocks: list[dict], max_workers: int = 4) -> list[dict]:
         from agents.analyst_consensus import fetch as fetch_consensus
         from data.yfinance_client import YFinanceClient
         _yf = YFinanceClient()
+        hung = False
         for s in stocks:
+            if hung:                      # yfinance stopped answering: don't wait on it again
+                s["analyst_consensus"] = None
+                continue
             try:
                 s["analyst_consensus"] = fetch_consensus(s["symbol"], s.get("current_price"), _yf)
+                hung = bool((s["analyst_consensus"] or {}).get("timed_out"))
+                if hung:
+                    logger.warning("[per_stock] yfinance timed out — consensus skipped "
+                                   "for the remaining names (neutral)")
             except Exception as e:
                 logger.warning(f"[per_stock] consensus fetch failed for {s.get('symbol')}: {e}")
                 s["analyst_consensus"] = None

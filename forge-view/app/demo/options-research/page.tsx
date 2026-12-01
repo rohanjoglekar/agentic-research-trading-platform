@@ -103,7 +103,7 @@ function Body() {
           <ul className="mt-5 mb-0 pl-5 grid gap-1.5 fs-note">
             <li>Health of the business blends profits, revenue growth, debt, cash and analyst views with the price trend.</li>
             <li>The equity research grade counts for a fifth of the final score.</li>
-            <li>Red flags cut the score: earnings within a month, thin trading, dilution or bankruptcy risk, a stock that just spiked.</li>
+            <li>Red flags cut the score: earnings within a month, thin trading, a stock in decline or below its 200-day average, a stock that just spiked.</li>
             <li>Ratings: A from 75, B from 60, C from 45, D below.</li>
           </ul>
         </Panel>

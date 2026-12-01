@@ -281,8 +281,8 @@ def test_the_loopback_probe_sees_an_open_loopback(s):
 @pytest.mark.parametrize("reachable, refused", [(True, True), (None, True), (False, False)])
 def test_the_agentic_engine_is_refused_while_the_sandbox_user_has_loopback(tmp_path, monkeypatch,
                                                                            reachable, refused):
-    """The model's Bash has the sandbox user's network: the dashboard API on
-    loopback takes requests without a login."""
+    """The model's Bash has the sandbox user's network, and that includes every
+    local service on loopback."""
     monkeypatch.delenv("DEEP_DCF_UNSANDBOXED", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     st = make_settings(tmp_path)

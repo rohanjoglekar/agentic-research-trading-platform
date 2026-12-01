@@ -205,13 +205,13 @@ reports every result against the S&P 500, including the unflattering ones.
   to 1.5%.
 - **Replayed the put-selling rules on real option prices.** The replay used
   Alpaca daily option bars, expired contracts included, from Jan 2024 to
-  Nov 2026: 11,087 stock-month chains and 374,638 candidate puts. A $100K
+  Nov 2026: 11,087 stock-month chains and 374,649 candidate puts. A $100K
   account ran through the live sizing, cash floor, volatility gate, sector cap
   and exits, paying 4% of the option price per side plus fees. The live setup
-  returned +5.2% a year with losing trades held to expiry (max drawdown
-  −12.7%, 81% win rate over 1,253 trades) and +4.1% with losers bought back,
+  returned +5.1% a year with losing trades held to expiry (max drawdown
+  −12.6%, 81% win rate over 1,234 trades) and +4.5% with losers bought back,
   against the S&P 500's +14.7%. Widening to the 300 most-traded stocks did
-  worse in all 200 randomised replays with losers held, and in 94% of them
+  worse in 98% of 200 randomised replays with losers held, and in 94% of them
   with losers bought back. The universe and price cap stayed. The strategy
   trails the index, and the replay is reported as a decision tool, not a
   performance claim.

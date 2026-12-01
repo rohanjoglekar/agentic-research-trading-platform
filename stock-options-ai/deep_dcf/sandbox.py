@@ -2,7 +2,7 @@
 
 The runner itself is root (it reads the trading .env files and writes the
 dashboard data dir). The headless Claude session gets a Bash tool, so it must
-NOT be root on a box that holds broker credentials. Every child process here:
+NOT be root on a server that holds other secrets. Every child process here:
 
   • runs as the dedicated system user (default `forge-dcf`), which cannot read
     /root at all (mode 700), with no supplementary groups and no-new-privileges
@@ -14,11 +14,10 @@ NOT be root on a box that holds broker credentials. Every child process here:
 
 The network is NOT closed by anything in this file. The agentic engine's CLI is
 started without WebFetch/WebSearch, but its Bash tool can open any connection
-the sandbox user can: the internet, and every service on loopback, including
-the dashboard API, which takes requests without a login. The egress rules in
-infrastructure/setup_deep_dcf.sh close loopback and the private networks to
-that user, and preflight refuses the agentic engine while loopback is still
-open to it (loopback_reachable). The batch engine runs only our own builder
+the sandbox user can: the internet, and every local service on loopback. The
+deployment's egress rules close loopback and the private networks to that
+user, and preflight refuses the agentic engine while loopback is still open to
+it (loopback_reachable). The batch engine runs only our own builder
 and checker in the sandbox, never model-written commands.
 
 Files coming back OUT of a run directory are opened with O_NOFOLLOW and must be
@@ -428,8 +427,7 @@ def loopback_reachable(s: Settings) -> Optional[bool]:
     """Can the sandbox user open a TCP connection on loopback? The runner
     listens on a free 127.0.0.1 port and a child, run as the sandbox user,
     tries to connect to it. If it can, a model's Bash command can reach every
-    local service, the dashboard API included. → True, False, or None when the
-    probe could not tell."""
+    local service. → True, False, or None when the probe could not tell."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
@@ -519,6 +517,6 @@ def preflight(s: Settings, engine: Optional[str] = None, *, start_processes: boo
             if open_ is not False:
                 problems.append("the sandbox user " + ("can open connections on loopback"
                                                        if open_ else "could not be tested for loopback access")
-                                + ", so a model's Bash commands could reach the local dashboard API; apply "
-                                "the egress rules in infrastructure/setup_deep_dcf.sh before using the agentic engine")
+                                + ", so a model's Bash commands could reach local services; apply the "
+                                "deployment's egress rules (the setup script) before using the agentic engine")
     return problems

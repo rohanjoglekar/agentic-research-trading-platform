@@ -406,8 +406,14 @@ ALPHA = {
     "reserve_etf": "BIL",                # 1–3mo T-bills: ultra-safe, liquid, no duration risk
     "reserve_floor": 0.03,               # min reserve when good buys are plentiful
     "reserve_ceiling": 0.18,             # max reserve when good buys are scarce
-    "opportunity_score_min": 72,         # an "extremely good buy" = composite ≥ this AND
-    "opportunity_dcf_min": 35.0,         #   DCF upside% ≥ this
+    # An "extremely good buy" is judged against TODAY's screen: grade in the top
+    # (1 - opportunity_grade_pct) of the screen AND trusted DCF upside in the top
+    # (1 - opportunity_dcf_pct) of the trusted DCFs. A fixed grade bar stranded the
+    # reserve: the weekly review raised it to 80 while the top grade was 78.
+    "opportunity_grade_pct": 0.90,       # top 10% by grade
+    "opportunity_dcf_pct": 0.75,         # top 25% of trusted DCF upsides
+    "opportunity_score_floor": 60,       # never below grade 60 or 20% upside, however weak
+    "opportunity_dcf_floor": 20.0,       #   the screen (guardrails: not governor-tunable)
     "opportunity_rich_count": 12,        # ≥ this many good buys → reserve at the floor
     "opportunity_lean_count": 3,         # ≤ this many good buys → reserve at the ceiling
 
@@ -459,8 +465,8 @@ ALPHA_CLAMPS = {
     "max_sector_weight": (0.20, 0.40),
     "reserve_floor": (0.02, 0.10),
     "reserve_ceiling": (0.10, 0.25),
-    "opportunity_score_min": (65, 85),
-    "opportunity_dcf_min": (20.0, 60.0),
+    "opportunity_grade_pct": (0.80, 0.95),
+    "opportunity_dcf_pct": (0.50, 0.90),
     "opportunity_rich_count": (6, 25),
     "opportunity_lean_count": (0, 6),
     "take_profit_pct": (0.15, 0.60),
@@ -636,8 +642,6 @@ FLAG_MULTIPLIERS = {
     "low_oi":       0.92,
     "itm":          0.70,   # already in the money — bad CSP, bad CC
     "locks_loss":   0.50,   # CC strike below cost basis
-    "bankruptcy":   0.60,
-    "dilution":     0.65,
     "declining":    0.88,
     "below_200ma":  0.92,
 }

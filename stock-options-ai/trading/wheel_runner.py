@@ -519,7 +519,7 @@ def _live_open_check(trader, sym: str, occ: str, strike: float) -> dict:
 
     The open used the scan's strike and premium, up to RISK.max_scan_age_hours
     old, with no live quote — the one consistent drag in the put-selling
-    replay (stock-options-ai/CLAUDE.md). Against the live underlying and the
+    replay (backtests/csp_universe). Against the live underlying and the
     contract's live quote, the scan's own limits must still hold: OTM ≥
     OPTIONS.otm_pct_min, spread ≤ OPTIONS.max_spread_pct, premium ≥
     OPTIONS.min_premium. The limit is the live mid (never below the bid).

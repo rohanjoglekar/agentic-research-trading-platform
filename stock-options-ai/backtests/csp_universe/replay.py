@@ -12,6 +12,11 @@ What is real and what is modelled
   the contract's last implied volatility. Fundamental and technical scores are
   held at the live scan's medians for every name, because no point-in-time
   fundamentals exist; ranking is therefore by the option-level terms only.
+- Risk flags come from the live scan's own builder (stock_risk_flags): earnings
+  within 30 days, below the 200-day average, RSI above 75 or below 30. The
+  stock bars start 2023-10-01, so the 200-day average is unknown (no flag)
+  before mid-July 2024. The flags that need fundamentals (short interest,
+  debt, current ratio, revenue, margins) are never raised, for the reason above.
 - Prices are each day's volume-weighted average (the option's and the
   stock's), not last trades: a single stale or off-market print would
   otherwise pick the "best" put and trip the stop.
@@ -43,7 +48,7 @@ from collections import defaultdict
 
 from common import CACHE, DATA_HOST, STOCK_END, get, load, save
 from config.settings import MARKET_REGIME, OPTIONS, RESERVE, RISK, SCREENER
-from scoring.composite_score import composite_trade_score
+from scoring.composite_score import composite_trade_score, stock_risk_flags
 
 R = 0.045
 MIN_VOL = 10                       # contracts traded on the signal day (stand-in for OI >= 100)
@@ -134,7 +139,8 @@ class Stock:
         return self.vw[j] if j >= 0 else None
 
     def stats(self, di: int):
-        """(avg volume 30d, RSI 14, distance from 52-week high, 30-day return)."""
+        """(avg volume 30d, RSI 14, distance from 52-week high, 30-day return,
+        above the 200-day average or None with fewer than 200 days)."""
         j = self.pos.get(di)
         if j is None:
             return None
@@ -151,7 +157,8 @@ class Stock:
                 rsi = 100.0 if dns == 0 else 100.0 - 100.0 / (1.0 + ups / dns)
             dd = ca[j] / max(ca[max(0, j - 251):j + 1]) - 1.0
             r30 = ca[j] / ca[j - 21] - 1.0 if j >= 21 else None
-            got = self._memo[j] = (av, rsi, dd, r30)
+            above200 = ca[j] > sum(ca[j - 199:j + 1]) / 200.0 if j >= 199 else None
+            got = self._memo[j] = (av, rsi, dd, r30, above200)
         return got
 
     def days_to_earnings(self, ordinal: int) -> int | None:
@@ -250,7 +257,7 @@ def build(limit: int | None = None) -> list[dict]:
                 delta = ncdf(d1) - 1.0
                 if pop < OPTIONS["min_pop"] or abs(delta) > OPTIONS["delta_target_high"] + 0.05:
                     continue
-                av, rsi, dd, r30 = st.stats(t)
+                av, rsi, dd, r30, above200 = st.stats(t)
                 if av < SCREENER["min_avg_volume_30d"]:
                     continue
                 de = st.days_to_earnings(M.ord[t])
@@ -259,12 +266,11 @@ def build(limit: int | None = None) -> list[dict]:
                     flags.append(f"Below preferred POP ({pop:.0%})")
                 if abs(delta) < OPTIONS["delta_target_low"] - 0.03:
                     flags.append(f"Delta {abs(delta):.2f} below sweet-spot")
-                if de is not None and 0 <= de <= 30:
-                    flags.append(f"Earnings in {de} days")
+                flags += stock_risk_flags(days_to_earnings=de, above_ma200=above200, rsi_14=rsi)
                 reg = regime_of(M.vix[t])
                 sc = composite_trade_score(
                     monthly_return_pct=monthly, pop_estimate=pop, liquidity_score=_liquidity(vol),
-                    fundamental_score=FUND, technical_score=TECH, iv_rank=50.0, days_to_earnings=de,
+                    fundamental_score=FUND, technical_score=TECH, iv_rank=None, days_to_earnings=de,
                     risk_flags=flags, strategy="CSP", rsi_14=rsi, drawdown_from_52w_high=dd,
                     recent_30d_return_pct=r30, regime=reg, downside_buffer_pct=buf * 100.0)
                 score = sc["final_score"]

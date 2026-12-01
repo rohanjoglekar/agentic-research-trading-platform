@@ -3,7 +3,7 @@
   "to": "2026-11-20",
   "account": 100000,
   "spy_cagr": 14.7,
-  "candidates": 374638,
+  "candidates": 374649,
   "pass_2pct": 127986,
   "groups": [
     {
@@ -11,26 +11,26 @@
       "rows": [
         {
           "name": "Held to expiry, shares taken if it comes to that",
-          "cagr": 5.2,
-          "mdd": -12.7,
-          "trades": 1253,
+          "cagr": 5.1,
+          "mdd": -12.6,
+          "trades": 1234,
           "win": 81,
           "live": true
         },
         {
           "name": "Bought back at 2.5 times the payment",
-          "cagr": 4.1,
-          "mdd": -12.5,
-          "trades": 1435,
+          "cagr": 4.5,
+          "mdd": -14.1,
+          "trades": 1418,
           "win": 73,
           "live": true
         },
         {
           "name": "Bought back only at 4 times the payment",
-          "cagr": 3.0,
-          "mdd": -12.6,
-          "trades": 1300,
-          "win": 79,
+          "cagr": 2.8,
+          "mdd": -13.2,
+          "trades": 1284,
+          "win": 78,
           "live": false
         }
       ]
@@ -40,34 +40,34 @@
       "rows": [
         {
           "name": "Once half the payment is earned",
-          "cagr": 3.9,
-          "mdd": -15.4,
-          "trades": 1717,
+          "cagr": 6.4,
+          "mdd": -16.0,
+          "trades": 1747,
           "win": 86,
           "live": false
         },
         {
           "name": "Once 65% is earned",
-          "cagr": 5.5,
-          "mdd": -13.5,
-          "trades": 1496,
-          "win": 83,
+          "cagr": 5.9,
+          "mdd": -12.3,
+          "trades": 1483,
+          "win": 84,
           "live": false
         },
         {
           "name": "Once 80% is earned",
-          "cagr": 5.2,
-          "mdd": -12.7,
-          "trades": 1253,
+          "cagr": 5.1,
+          "mdd": -12.6,
+          "trades": 1234,
           "win": 81,
           "live": true
         },
         {
           "name": "Never: held to expiry",
-          "cagr": 6.4,
-          "mdd": -13.2,
-          "trades": 874,
-          "win": 78,
+          "cagr": 4.2,
+          "mdd": -13.4,
+          "trades": 860,
+          "win": 77,
           "live": false
         }
       ]
@@ -77,26 +77,26 @@
       "rows": [
         {
           "name": "1% a month",
-          "cagr": 5.1,
-          "mdd": -9.7,
-          "trades": 1188,
+          "cagr": 5.6,
+          "mdd": -10.9,
+          "trades": 1196,
           "win": 88,
           "live": false
         },
         {
           "name": "2% a month",
-          "cagr": 5.2,
-          "mdd": -12.7,
-          "trades": 1253,
+          "cagr": 5.1,
+          "mdd": -12.6,
+          "trades": 1234,
           "win": 81,
           "live": true
         },
         {
           "name": "3% a month",
-          "cagr": 3.8,
-          "mdd": -15.5,
-          "trades": 1145,
-          "win": 78,
+          "cagr": 1.7,
+          "mdd": -18.2,
+          "trades": 1106,
+          "win": 77,
           "live": false
         }
       ]
@@ -106,25 +106,25 @@
       "rows": [
         {
           "name": "Today's list of about 90, up to $100 a share",
-          "cagr": 5.2,
-          "mdd": -12.7,
-          "trades": 1253,
+          "cagr": 5.1,
+          "mdd": -12.6,
+          "trades": 1234,
           "win": 81,
           "live": true
         },
         {
           "name": "Today's list, any share price",
-          "cagr": 0.5,
-          "mdd": -14.7,
-          "trades": 1116,
+          "cagr": 2.3,
+          "mdd": -14.0,
+          "trades": 1138,
           "win": 81,
           "live": false
         },
         {
           "name": "The 300 most-traded US stocks, any share price",
-          "cagr": -3.4,
-          "mdd": -26.2,
-          "trades": 1106,
+          "cagr": 0.7,
+          "mdd": -26.1,
+          "trades": 1158,
           "win": 82,
           "live": false
         }

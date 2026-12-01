@@ -13,19 +13,32 @@ import pandas as pd
 from loguru import logger
 
 from config.settings import SCREENER, DEFAULT_UNIVERSE, ETF_BLOCKLIST
+from scoring.composite_score import none_if_missing, stock_risk_flags
+
+# The screener columns stock_risk_flags() reads.
+_FLAG_INPUTS = ("short_float", "revenue_growth", "debt_to_equity", "current_ratio",
+                "days_to_earnings", "above_ma200", "rsi_14", "profit_margin")
+
+
+def _known(row) -> dict:
+    """The row as a dict with every missing value as None (see none_if_missing)."""
+    return {k: none_if_missing(v) for k, v in row.items()}
 
 
 class StockScreener:
     """
     Screens a universe of tickers against configurable filters.
-    Designed to work with real yfinance data or mock data interchangeably.
+    Designed to work with live market data or mock data interchangeably.
     """
 
     def __init__(self, yf_client=None, alpaca_client=None):
         """
         Args:
-            yf_client: YFinanceClient instance
-            alpaca_client: AlpacaClient instance (optional, supplements yfinance)
+            yf_client: the market-data client (the live scan passes an
+                AlpacaOptionsClient): get_stock_info, get_technical_data,
+                days_to_earnings, get_options_expirations. The name predates
+                the move off yfinance.
+            alpaca_client: AlpacaClient instance (optional, unused by the scan)
         """
         self.yf = yf_client
         self.alpaca = alpaca_client
@@ -111,7 +124,7 @@ class StockScreener:
     def _fetch_universe(self, universe: list) -> pd.DataFrame:
         """
         Fetches key data for all symbols in universe.
-        Falls back gracefully per symbol if yfinance errors out.
+        Falls back gracefully per symbol if the data client errors out.
         """
         rows = []
         for sym in universe:
@@ -131,7 +144,6 @@ class StockScreener:
                     "revenue_growth": info.get("revenue_growth"),
                     "profit_margin": info.get("profit_margin"),
                     "debt_to_equity": info.get("debt_to_equity"),
-                    "dividend_yield": info.get("dividend_yield"),
                     "current_ratio": info.get("current_ratio"),
                     "short_float": info.get("short_float"),
                     "recommendation": info.get("recommendation"),
@@ -255,6 +267,7 @@ class StockScreener:
 
     def _score_fundamentals(self, row: pd.Series) -> float:
         """Returns 0-100 fundamental quality score."""
+        row = _known(row)
         score = 50.0  # neutral start
 
         # Profitability (±20 points)
@@ -297,6 +310,7 @@ class StockScreener:
 
     def _score_technicals(self, row: pd.Series) -> float:
         """Returns 0-100 technical trend score."""
+        row = _known(row)
         score = 50.0
 
         # Trend vs MAs (±25 points)
@@ -326,6 +340,7 @@ class StockScreener:
 
     def _score_volatility(self, row: pd.Series) -> float:
         """Returns 0-100 score for volatility quality (premium selling context)."""
+        row = _known(row)
         score = 50.0
 
         # IV level — want elevated but not insane
@@ -355,36 +370,7 @@ class StockScreener:
 
     def _get_risk_flags(self, row: pd.Series) -> list:
         """Returns list of risk warning strings for this stock."""
-        flags = []
-
-        if row.get("short_float", 0) and row["short_float"] > 0.20:
-            flags.append(f"High short interest ({row['short_float']:.0%})")
-
-        if row.get("revenue_growth") is not None and row["revenue_growth"] < -0.15:
-            flags.append("Revenue declining >15%")
-
-        if row.get("debt_to_equity") is not None and row["debt_to_equity"] > 3.0:
-            flags.append(f"High D/E ratio ({row['debt_to_equity']:.1f})")
-
-        if row.get("current_ratio") is not None and row["current_ratio"] < 1.0:
-            flags.append(f"Current ratio below 1 ({row['current_ratio']:.2f})")
-
-        if row.get("days_to_earnings") is not None and 0 <= row["days_to_earnings"] <= 30:
-            flags.append(f"Earnings in {row['days_to_earnings']} days")
-
-        if row.get("above_ma200") is False:
-            flags.append("Below 200-day MA (downtrend)")
-
-        if row.get("rsi_14") is not None:
-            if row["rsi_14"] > 75:
-                flags.append(f"Overbought (RSI {row['rsi_14']:.0f})")
-            elif row["rsi_14"] < 30:
-                flags.append(f"Oversold (RSI {row['rsi_14']:.0f})")
-
-        if row.get("profit_margin") is not None and row["profit_margin"] < -0.20:
-            flags.append("Deeply unprofitable")
-
-        return flags
+        return stock_risk_flags(**{k: row.get(k) for k in _FLAG_INPUTS})
 
     # ──────────────────────────────────────────────────────────────────────────
     # Utility
@@ -392,7 +378,7 @@ class StockScreener:
 
     def get_optionable_check(self, symbol: str) -> bool:
         """
-        Checks if a symbol has options available in yfinance.
+        Checks if a symbol has options available from the data client.
         Returns True if at least one expiration exists.
         """
         if not self.yf:
