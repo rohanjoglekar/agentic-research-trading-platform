@@ -13,7 +13,7 @@ with three rules:
      driven by the same VIX regime the wheel already classifies.
 
   2. Slow release / fast rebuild. The *enforced* floor only eases toward its
-     target a small step per run when LOWERING (so a single calm reading can't
+     target a small step per trading day when LOWERING (so a single calm reading can't
      dump all the dry powder — "slowly release the lever"), but may rise faster
      when the regime worsens (rebuild the cushion quickly when danger arrives).
 
@@ -25,6 +25,17 @@ prior floor, so the reserve releases and rebuilds itself. `next_cash_floor` is
 pure (no I/O) and unit-tested in tests/test_reserve_floor.py.
 """
 from __future__ import annotations
+
+import datetime
+
+
+def trading_day() -> str:
+    """Today's date in New York (the trading calendar's day), ISO format."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:                                         # no tz database
+        return (datetime.datetime.utcnow() - datetime.timedelta(hours=5)).date().isoformat()
 
 
 def next_cash_floor(prev_floor: float | None, regime: str, cfg: dict) -> float:
@@ -60,13 +71,20 @@ def next_cash_floor(prev_floor: float | None, regime: str, cfg: dict) -> float:
     return round(max(catastrophe, nxt), 4)
 
 
-def resolve_floor(state: dict, regime: str, cfg: dict, legacy_static: float) -> dict:
+def resolve_floor(state: dict, regime: str, cfg: dict, legacy_static: float,
+                  today: str | None = None) -> dict:
     """Advance the smoothed floor and return a status dict for state + dashboard.
 
     `state["cash_floor_pct"]` carries the smoothing across runs; on the very
     first run after deploy it's absent, so we seed from `legacy_static` (the old
     RISK["min_cash_buffer"]) and ease from there — the floor glides 20%→target
-    over several runs instead of snapping.
+    over several trading days instead of snapping.
+
+    The slow RELEASE is rate-limited by trading day: one max_release_step per
+    day (`state["cash_floor_released_on"]` holds the day of the last one), not
+    one per invocation — three cron runs a day used to release three steps.
+    Rebuilding the floor is not rate-limited. The caller persists
+    floor_pct and, when "released_on" is set, the day.
     """
     if not cfg.get("enabled", True):
         floor = float(legacy_static)
@@ -78,10 +96,20 @@ def resolve_floor(state: dict, regime: str, cfg: dict, legacy_static: float) -> 
     if prev is None:
         prev = float(legacy_static)
     floor = next_cash_floor(prev, regime, cfg)
+    today = today or trading_day()
 
     base = float(cfg["base_floor_by_regime"].get(regime, cfg["default_floor"]))
     target = max(base, float(cfg["catastrophe_floor"]))
-    easing = "release" if floor < prev else "rebuild" if floor > prev else "steady"
+    released_on = None
+    if floor < float(prev):
+        if state.get("cash_floor_released_on") == today:
+            floor = max(float(cfg["catastrophe_floor"]), float(prev))   # one step a day
+            easing = "release_waits_a_day"
+        else:
+            easing, released_on = "release", today
+    else:
+        easing = "rebuild" if floor > float(prev) else "steady"
     return {"floor_pct": round(floor, 4), "target_pct": round(target, 4),
             "regime": regime, "catastrophe_pct": float(cfg["catastrophe_floor"]),
-            "easing": easing, "adaptive": True, "prev_pct": round(float(prev), 4)}
+            "easing": easing, "adaptive": True, "prev_pct": round(float(prev), 4),
+            "released_on": released_on}

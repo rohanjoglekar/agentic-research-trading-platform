@@ -36,6 +36,7 @@ _spec.loader.exec_module(build_model)          # openpyxl is imported lazily ins
 
 YEARS = build_model.YEARS
 CHARS_PER_TOKEN_FLOOR = 1.5      # reservation estimate: real JSON runs ~2.5-4 chars/token
+LIM = build_model.ACCEPT_DEFAULTS    # the acceptance check's WACC and terminal-growth limits
 
 
 def _scen_schema() -> dict:
@@ -55,9 +56,12 @@ def _scen_schema() -> dict:
         "tax_rate": num("Cash tax rate on positive EBIT, 0.21 = 21%."),
         "nwc_pct_of_revenue_change": num("Increase in working capital per $1 of revenue growth "
                                          "(negative for businesses that collect cash up front)."),
-        "terminal_growth": num("Perpetual growth after year 10, 0.025 = 2.5%. At most 0.045."),
+        "terminal_growth": num(f"Perpetual growth after year {YEARS}, 0.025 = 2.5%. Between "
+                               f"{LIM['tg_min']:g} and {LIM['tg_max']:g}, and at least "
+                               f"{LIM['min_wacc_tg_spread']:g} below this case's WACC."),
         "wacc_adjustment": num("Added to the CAPM WACC for this case, e.g. 0.0075 for bear, 0 for "
-                               "base, -0.0075 for bull. Between -0.03 and 0.03."),
+                               "base, -0.0075 for bull. Between -0.03 and 0.03, and the case's WACC "
+                               f"after it must stay between {LIM['wacc_min']:g} and {LIM['wacc_max']:g}."),
     }
     return {"type": "object", "properties": props, "required": list(props),
             "additionalProperties": False}
@@ -130,8 +134,11 @@ that is almost all terminal value is rejected.
 - Make the cases genuinely different. Bear must be worth less than base and \
 base less than bull. Move growth, margins and the WACC adjustment together in \
 the direction each case implies.
-- The terminal growth must stay at least 2 percentage points below the WACC in \
-every case, and no higher than 4.5%.
+- In every case the WACC after your wacc_adjustment must be between \
+{LIM['wacc_min']:.0%} and {LIM['wacc_max']:.0%}, and the terminal growth between \
+{LIM['tg_min']:.0%} and {LIM['tg_max']:.1%} and at least \
+{LIM['min_wacc_tg_spread'] * 100:.0f} percentage points below the WACC. An answer \
+outside these limits is rejected.
 - Use business_flags. A capital-intensive company is mid build-out: normalise \
 capex toward a sustainable level over the period. A serial acquirer grows by \
 buying companies, so fund that growth through capex_pct rather than assuming \
@@ -148,25 +155,45 @@ numbers in them.
 
 # ── inputs → prompt ─────────────────────────────────────────────────────────
 
-def _to_millions(obj, key: str = ""):
+# Numbers in the detail block that are NOT dollars or share counts: ratios,
+# per-share figures and counts. Everything else is money or shares and goes to
+# millions, whatever its size. (Deciding by size read a raw $9,000 line as
+# $9,000M, because the prompt says every money value is in millions.)
+NOT_MONEY = frozenset({
+    "gross_margin", "operating_margin", "revenue_growth_yoy",               # ttm ratios
+    "eps_diluted",                                                          # annual.shares
+    "forward_eps", "trailing_eps", "forward_pe", "analyst_count", "earnings_growth_yoy",
+})
+NOT_MONEY_SECTIONS = frozenset({"consensus", "business_flags", "data_quality_notes"})
+
+
+def _millions(x: float) -> float:
+    v = x / 1e6
+    return round(v, 1) if abs(v) >= 1 else round(v, 4)
+
+
+def _to_millions(obj, key: str = "", money: bool = True):
     """Recursively shrink inputs for the prompt: drop nulls and source strings,
-    and express every large number (dollars, shares) in millions."""
+    and express every dollar amount and share count in millions. What is money
+    is decided by the key (NOT_MONEY), never by the size of the number."""
+    if key in NOT_MONEY or key in NOT_MONEY_SECTIONS:
+        money = False
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
             if v is None or k in ("xbrl_tags_used", "units_note") or k.endswith("_source") or k == "source":
                 continue
-            v2 = _to_millions(v, k)
+            v2 = _to_millions(v, k, money)
             if v2 not in (None, {}, []):
                 out[k] = v2
         return out
     if isinstance(obj, list):
-        return [_to_millions(x, key) for x in obj]
+        return [_to_millions(x, key, money) for x in obj]
     if isinstance(obj, float) or isinstance(obj, int) and not isinstance(obj, bool):
         if not math.isfinite(float(obj)):
             return None
-        if abs(obj) >= 1e4:
-            return round(obj / 1e6, 1)
+        if money:
+            return _millions(float(obj))
         return round(float(obj), 4) if isinstance(obj, float) else obj
     return obj
 
@@ -314,22 +341,64 @@ def parse_answer(message) -> tuple[Optional[dict], Optional[str], str]:
 
 # ── client ──────────────────────────────────────────────────────────────────
 
+class SubmitRejected(RuntimeError):
+    """The API answered the create call with a definite client error, so no
+    batch exists and nothing can be billed. Any other failure of the call (a
+    timeout, a dropped connection, a 5xx) leaves the outcome unknown."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(f"{status_code}: {message}")
+        self.status_code = status_code
+
+
+def definite_rejection(status_code) -> bool:
+    """A 4xx answer means the API refused the request. 408 is the exception:
+    the server gave up waiting, which says nothing about what it had done."""
+    return isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 408
+
+
 class BatchClient:
-    """The three calls the runner makes, behind one seam tests can replace."""
+    """The calls the runner makes, behind one seam tests can replace."""
 
     def __init__(self, api_key: str):
         import anthropic
 
+        self._errors = anthropic
+        # Reads (status, results, list) are safe to retry. A create is not: the
+        # API takes no idempotency key, so a retry after a timeout the server had
+        # already accepted creates a second billed batch that no ledger records.
         self._client = anthropic.Anthropic(api_key=api_key, max_retries=4)
+        self._create = self._client.with_options(max_retries=0)
 
     def submit(self, requests: list[tuple[str, dict]]) -> str:
+        """ONE create attempt → batch id. Raises SubmitRejected when the API
+        definitely refused it; any other exception means it may exist."""
         from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
         from anthropic.types.messages.batch_create_params import Request
 
-        batch = self._client.messages.batches.create(requests=[
-            Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**params))
-            for cid, params in requests])
+        reqs = [Request(custom_id=cid, params=MessageCreateParamsNonStreaming(**params))
+                for cid, params in requests]
+        try:
+            batch = self._create.messages.batches.create(requests=reqs)
+        except self._errors.APIStatusError as e:
+            if definite_rejection(e.status_code):
+                raise SubmitRejected(e.status_code, str(e)[:300]) from e
+            raise
         return batch.id
+
+    def recent(self, since) -> list[dict]:
+        """Batches created at or after `since` (newest first, as the API lists
+        them): {id, created_at, processing_status, requests}."""
+        out = []
+        for b in self._client.messages.batches.list(limit=100):
+            if b.created_at < since:
+                break
+            rc = b.request_counts
+            total = sum(int(getattr(rc, k, 0) or 0)
+                        for k in ("processing", "succeeded", "errored", "canceled", "expired"))
+            out.append({"id": b.id, "created_at": b.created_at,
+                        "processing_status": b.processing_status, "requests": total})
+        return out
 
     def status(self, batch_id: str) -> dict:
         b = self._client.messages.batches.retrieve(batch_id)

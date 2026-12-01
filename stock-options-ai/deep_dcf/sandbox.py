@@ -5,13 +5,21 @@ dashboard data dir). The headless Claude session gets a Bash tool, so it must
 NOT be root on a box that holds broker credentials. Every child process here:
 
   • runs as the dedicated system user (default `forge-dcf`), which cannot read
-    /root at all (mode 700), with no supplementary groups and no-new-privileges;
+    /root at all (mode 700), with no supplementary groups and no-new-privileges
+    (setpriv; a sandboxed child is refused when setpriv is missing);
   • gets a clean, explicit environment — nothing inherited from the runner, so
     the only secret it ever sees is the one Anthropic API key it needs;
   • works in its own run directory; tools, the Python venv and the skill live
-    under a root-owned prefix it can read but not change;
-  • has no web tools (the CLI is started without WebFetch/WebSearch), so there
-    is no untrusted content for a prompt injection to arrive in.
+    under a root-owned prefix it can read but not change.
+
+The network is NOT closed by anything in this file. The agentic engine's CLI is
+started without WebFetch/WebSearch, but its Bash tool can open any connection
+the sandbox user can: the internet, and every service on loopback, including
+the dashboard API, which takes requests without a login. The egress rules in
+infrastructure/setup_deep_dcf.sh close loopback and the private networks to
+that user, and preflight refuses the agentic engine while loopback is still
+open to it (loopback_reachable). The batch engine runs only our own builder
+and checker in the sandbox, never model-written commands.
 
 Files coming back OUT of a run directory are opened with O_NOFOLLOW and must be
 regular files under a size cap, so a symlink planted in the run dir cannot make
@@ -20,11 +28,13 @@ root publish something else.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pwd
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import time
@@ -173,8 +183,11 @@ def run_cmd(s: Settings, cmd: list[str], *, cwd: Path, env: dict, timeout: float
     if ids is not None:
         kwargs.update(user=ids[0], group=ids[1], extra_groups=[], umask=0o077)
         setpriv = shutil.which("setpriv")
-        if setpriv:
-            cmd = [setpriv, "--no-new-privs", "--"] + list(cmd)
+        if not setpriv:
+            # without it a setuid binary could hand the child privileges back
+            raise SandboxError("setpriv (util-linux) is missing: refusing to start a sandboxed "
+                               "process without no-new-privileges")
+        cmd = [setpriv, "--no-new-privs", "--"] + list(cmd)
     t0 = time.monotonic()
     proc = subprocess.Popen(
         cmd, cwd=str(cwd), env=env, start_new_session=True,
@@ -218,9 +231,19 @@ def make_run_dir(s: Settings, symbol: str, run_id: str) -> Path:
     return run_dir
 
 
-def write_input(run_dir: Path, name: str, text: str) -> Path:
-    """A root-written, world-readable file in the run dir (the model reads it)."""
+def write_input(run_dir: Path, name: str, text: str, *, replace: bool = False) -> Path:
+    """A root-written, world-readable file in the run dir (the model reads it).
+
+    `replace` is for a step that may be repeated: a collection interrupted after
+    writing the file resumes by writing it again. Whatever has the name is
+    unlinked first (a symlink is removed, never followed), then the file is
+    created fresh with O_EXCL as usual."""
     path = run_dir / name
+    if replace:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -304,7 +327,8 @@ def run_claude(s: Settings, *, run_dir: Path, model: str, budget_usd: float, pro
     pr = run_cmd(s, cmd, cwd=run_dir, env=env, timeout=s.run_timeout_s, stdin_text=prompt)
     result = parse_claude_result(pr.stdout)
     cost = result.get("total_cost_usd") if result else None
-    reported = isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0
+    reported = (isinstance(cost, (int, float)) and not isinstance(cost, bool)
+                and math.isfinite(cost) and cost >= 0)            # the JSON may say Infinity
     if reported:
         cost_usd, cost_source = float(cost), "reported"
     elif result is None and not pr.timed_out and pr.duration_s < FAST_FAIL_S:
@@ -400,9 +424,37 @@ def run_builder(s: Settings, *, run_dir: Path, trusted_inputs: Path, timeout: fl
     return out
 
 
-def preflight(s: Settings, engine: Optional[str] = None) -> list[str]:
+def loopback_reachable(s: Settings) -> Optional[bool]:
+    """Can the sandbox user open a TCP connection on loopback? The runner
+    listens on a free 127.0.0.1 port and a child, run as the sandbox user,
+    tries to connect to it. If it can, a model's Bash command can reach every
+    local service, the dashboard API included. → True, False, or None when the
+    probe could not tell."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        code = ("import socket, sys\n"
+                "try:\n"
+                f"    socket.create_connection(('127.0.0.1', {port}), 5).close()\n"
+                "except OSError:\n"
+                "    sys.exit(3)\n")
+        env = base_env(s, s.sandbox_home)
+        env["TMPDIR"] = "/tmp"
+        pr = run_cmd(s, [str(s.venv_bin / "python3"), "-c", code], cwd=s.sandbox_home, env=env, timeout=30)
+    if pr.timed_out:
+        return None
+    return {0: True, 3: False}.get(pr.returncode)
+
+
+def preflight(s: Settings, engine: Optional[str] = None, *, start_processes: bool = True) -> list[str]:
     """Everything a paid run needs, checked before a cent is spent. The batch
-    engine never starts the Claude CLI, so only the agentic engine needs it."""
+    engine never starts the Claude CLI, so only the agentic engine needs it.
+
+    The last checks start processes as the sandbox user, and every such process
+    ends with reap(), which kills EVERY process of that user. A caller that does
+    not hold the run lock must pass start_processes=False, or it can kill a
+    paid run in progress."""
     engine = engine or s.engine
     agentic = engine == "agentic"
     problems: list[str] = []
@@ -410,6 +462,9 @@ def preflight(s: Settings, engine: Optional[str] = None) -> list[str]:
         _ids(s)
     except SandboxError as e:
         problems.append(str(e))
+    if not unsandboxed_ok() and not shutil.which("setpriv"):
+        problems.append("setpriv (util-linux) is missing: sandboxed processes would run without "
+                        "no-new-privileges")
     if agentic and not Path(s.claude_bin).exists():
         problems.append(f"Claude CLI not found at {s.claude_bin}")
     if not (s.venv_bin / "python3").exists():
@@ -436,7 +491,7 @@ def preflight(s: Settings, engine: Optional[str] = None) -> list[str]:
     key, _ = s.api_key()
     if not key:
         problems.append("no Anthropic API key (DEEP_DCF_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY)")
-    if not problems:
+    if not problems and start_processes:
         # Everything exists — but does it RUN as the sandbox user? (A venv or a
         # CLI readable only by root passes every check above and fails every run.)
         env = base_env(s, s.sandbox_home)
@@ -454,4 +509,16 @@ def preflight(s: Settings, engine: Optional[str] = None) -> list[str]:
             if pr.timed_out or pr.returncode != 0:
                 problems.append(f"{what} does not run as the sandbox user (exit {pr.returncode}): "
                                 f"{(pr.stderr or pr.stdout).strip()[-160:]}")
+        if agentic and not unsandboxed_ok():
+            # the model's Bash runs with this user's network; loopback must be shut
+            try:
+                open_ = loopback_reachable(s)
+            except Exception as e:
+                open_ = None
+                logger.warning(f"[deep-dcf] loopback probe failed: {e!r}")
+            if open_ is not False:
+                problems.append("the sandbox user " + ("can open connections on loopback"
+                                                       if open_ else "could not be tested for loopback access")
+                                + ", so a model's Bash commands could reach the local dashboard API; apply "
+                                "the egress rules in infrastructure/setup_deep_dcf.sh before using the agentic engine")
     return problems

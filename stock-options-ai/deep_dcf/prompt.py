@@ -1,9 +1,11 @@
 """The two prompts for a headless `/dcf-model` run.
 
 The dcf-model skill is written for an interactive session ("verify step-by-step
-with the user", "fetch data from the web"). Here nobody is watching and there is
-no web, so the system prompt replaces those two habits and states the delivery
-contract; the skill text itself is passed through unchanged in the user prompt.
+with the user", "fetch data from the web"). Here nobody is watching and the web
+must not be used (the CLI has no web tools; its Bash tool still has whatever
+network the sandbox user has, see sandbox.py), so the system prompt replaces
+those two habits and states the delivery contract; the skill text itself is
+passed through unchanged in the user prompt.
 """
 from __future__ import annotations
 
@@ -18,8 +20,9 @@ This changes two things in the dcf-model skill you are given:
 do the check yourself instead: print the block, compare it with inputs.json, fix \
 what is wrong, and continue. Never stop to ask.
 - Where the skill says to fetch data from the web, MCP servers or filings, use \
-inputs.json instead. It is the single source of data and there is no network \
-access. Do not try to browse, fetch or install anything.
+inputs.json instead. It is the single source of data. Do not use the network \
+at all: do not browse, fetch, call any API or local service, or install \
+anything.
 
 # What you have
 
@@ -102,9 +105,12 @@ cell to make a check pass.
 adjust for leases, minority interests, preferred stock or anything else, fold \
 it into the net debt cell (net cash is a negative net debt).
 - Each sensitivity table is a 5x5 grid of formulas that each recalculate the \
-DCF for their own row and column values. The centre cell equals the base \
-implied price and the cells around it differ from it. A cell that only \
-references the valuation summary is rejected.
+DCF for their own row and column values. The row values sit in a column to \
+the left of the grid and the column values in a row above it, and every \
+cell's formula references the row value in its own row and the column value \
+in its own column. The centre cell equals the base implied price and the \
+cells around it differ from it. A cell that only references or scales the \
+valuation summary is rejected.
 - Bear ≤ Base ≤ Bull, and Bear < Bull.
 - WACC between 5% and 16% in every case, terminal growth at most 4.5%, and \
 WACC at least 2 points above terminal growth.
@@ -113,7 +119,10 @@ value. Above that, use a longer explicit period (7-10 years) with growth fading 
 toward the terminal rate, rather than a short model that puts everything in \
 the terminal.
 - Price, share count, starting revenue and the units of net debt agree with \
-inputs.json.
+inputs.json. A net debt of the opposite sign, or more than 2x off either way \
+(zero included), is rejected unless `summary.json` carries a \
+`net_debt_explanation` string saying what was folded in (leases, minority \
+interests, preferred stock).
 - The base fair value is between 0.2x and 5x the market price. Outside that \
 range the model has a units or structural error; find it.
 

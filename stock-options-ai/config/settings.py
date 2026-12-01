@@ -140,7 +140,7 @@ RISK = {
 # code path ever deployed. RESERVE makes the floor adaptive + gradual instead
 # (see trading/reserve.py): the TARGET floor is regime-scaled (low in calm =
 # deploy the reserve, high in stress = hoard), the ENFORCED floor only eases
-# toward that target a small step per run when LOWERING (slow release, so one
+# toward that target a small step per trading day when LOWERING (slow release, so one
 # calm reading can't dump all the dry powder) but may rise faster when the
 # regime worsens (rebuild the cushion quickly), and an absolute catastrophe
 # floor is never crossed. No manual lever — it releases/rebuilds itself.
@@ -156,7 +156,7 @@ RESERVE = {
     },
     "default_floor":    0.20,   # unknown/missing regime → legacy behavior
     "catastrophe_floor": 0.05,  # ABSOLUTE hard line — never deploy below this
-    "max_release_step": 0.02,   # ≤2% of equity LOWER per run (slow release)
+    "max_release_step": 0.02,   # ≤2% of equity LOWER per trading day (slow release)
     "max_rebuild_step": 0.06,   # ≤6% of equity HIGHER per run (fast rebuild)
 }
 
@@ -233,6 +233,7 @@ AGENT = {
     },
     "roll": {
         "min_otm_bump": RISK["roll_otm_pct_bump"],  # new strike ≥ this much further OTM (0.05)
+        "max_otm_bump": 0.25,                       # cap on the agent's ROLL_OTM_PCT
         "min_credit_per_share": 0.0,                # roll must be net credit (≥ $0)
         "target_dte_min": OPTIONS["preferred_dte_min"],  # prefer 21–45 DTE roll target
         "target_dte_max": OPTIONS["preferred_dte_max"],
@@ -292,6 +293,10 @@ COVERED_CALLS = {
     # BROKEN posture the basis floor is lifted — strikes only need to be just-OTM
     # so we can sell near-ATM for max premium and welcome assignment (a clean exit).
     "require_above_cost_basis": True,
+    # A tracked thesis last written more than this many days ago is ignored
+    # (posture falls back to the scan / neutral); thesis_store "broken" lifts
+    # the floor only after two status reads in a row.
+    "thesis_max_age_days": 14,
 
     # ─── Order placement ────────────────────────────────────────────────────
     "sell_undercut": 0.05,             # quote the STO this far below mid (floored at bid) so it fills
@@ -385,7 +390,6 @@ ALPHA = {
 
     # ── Satellite — the conviction book (all names from research.json) ──
     "satellite_max_names": 22,           # target 18–25 high-conviction names
-    "satellite_min_names": 12,           # shown on the dashboard and tunable; the builder does not enforce a minimum
     "hold_rank_ratio": 1.5,              # a HELD name keeps its slot while it ranks within
                                          # 1.5x the satellite size (33 of 22); a new name must
                                          # make the top 22. Stops names at the cut swapping in
@@ -448,7 +452,6 @@ ALPHA = {
 ALPHA_CLAMPS = {
     "core_weight": (0.05, 0.30),
     "satellite_max_names": (12, 30),
-    "satellite_min_names": (8, 20),
     "satellite_min_score": (45, 70),
     "watch_min_score": (60, 82),
     "dcf_tilt": (0.0, 1.0),
@@ -476,7 +479,9 @@ ALPHA_GOVERNOR = {
     "ollama_url": os.getenv("OLLAMA_URL", "http://127.0.0.1:11434"),
     "timeout_s": int(os.getenv("ALPHA_GOVERNOR_TIMEOUT", "300")),  # 8GB box: cold llama3.2:3b load ~150s
     "temperature": 0.3,
-    "min_history_points": 4,      # need ≥ this many perf points before a re-tune is trusted
+    "min_history_days": 20,       # trading days with a perf point before a re-tune is trusted
+                                  # (the runner writes 3-4 points a day, so counting points
+                                  # let a single day of history through)
     "max_step_frac": 0.34,        # LLM may move a knob at most 34% of its clamp range per run
     "log_path": os.getenv("ALPHA_GOVERNOR_LOG", "data/alpha_governor_log.jsonl"),
 }

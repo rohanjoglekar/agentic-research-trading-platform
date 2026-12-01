@@ -30,9 +30,27 @@ RESEARCH_TTL_SEC = 12 * 3600
 # data-health warning (the "fundamentals wiped → momentum-only scores" guard).
 DCF_COVERAGE_FLOOR = 0.30
 
-# (symbol, name, sector) — sectors follow yfinance naming so they line up with
-# the risk page's sector math. This inline list is the FALLBACK; the live universe
-# is loaded from data/universe/stocks.json (S&P 500 ∪ Nasdaq-100) by _load_universe()
+# One sector vocabulary everywhere: Yahoo Finance's, which the fundamentals, the
+# risk page's sector math and the public demo use. Sector medians and the alpha
+# book's sector caps key on the name, so "Financials" next to "Financial
+# Services" split one sector in two. build_universe.py wrote GICS names until
+# 2026-11, so a stocks.json built before then still carries them: mapped here.
+SECTORS = frozenset({"Technology", "Healthcare", "Financial Services", "Consumer Cyclical",
+                     "Consumer Defensive", "Communication Services", "Industrials", "Energy",
+                     "Basic Materials", "Real Estate", "Utilities"})
+SECTOR_ALIASES = {"Financials": "Financial Services", "Materials": "Basic Materials",
+                  "Consumer Staples": "Consumer Defensive", "Information Technology": "Technology",
+                  "Health Care": "Healthcare", "Consumer Discretionary": "Consumer Cyclical"}
+
+
+def canonical_sector(sector) -> str:
+    s = str(sector or "").strip()
+    return SECTOR_ALIASES.get(s, s) or "Unknown"
+
+
+# (symbol, name, sector), sectors in the vocabulary above. This inline list is
+# the FALLBACK; the live universe is loaded from data/universe/stocks.json
+# (S&P 500 ∪ Nasdaq-100) by _load_universe()
 # below, so the screen always renders even if that file is missing.
 _FALLBACK_UNIVERSE: list[tuple[str, str, str]] = [
     ("AAPL", "Apple", "Technology"), ("MSFT", "Microsoft", "Technology"),
@@ -218,9 +236,9 @@ _EXTRA_UNIVERSE: list[tuple[str, str, str]] = [
     ("AFRM", "Affirm", "Financial Services"), ("UPST", "Upstart", "Financial Services"),
     # ── High-interest growth / consumer / platforms ──
     ("RDDT", "Reddit", "Communication Services"), ("HIMS", "Hims & Hers Health", "Healthcare"),
-    ("CELH", "Celsius Holdings", "Consumer Staples"), ("RBLX", "Roblox", "Communication Services"),
+    ("CELH", "Celsius Holdings", "Consumer Defensive"), ("RBLX", "Roblox", "Communication Services"),
     ("DKNG", "DraftKings", "Consumer Cyclical"), ("U", "Unity Software", "Technology"),
-    ("RKLB", "Rocket Lab", "Industrials"), ("DUOL", "Duolingo", "Technology"),
+    ("DUOL", "Duolingo", "Technology"),
     ("TTD", "The Trade Desk", "Technology"), ("APP", "AppLovin", "Technology"),
     ("ASAN", "Asana", "Technology"), ("PGY", "Pagaya Technologies", "Financial Services"),
 ]
@@ -242,7 +260,7 @@ def _load_universe() -> list[tuple[str, str, str]]:
         sym = _TICKER_REMAP.get(sym, sym)
         if sym and sym not in seen:
             seen.add(sym)
-            out.append((sym, name or sym, sector))
+            out.append((sym, name or sym, canonical_sector(sector)))
     return out or _FALLBACK_UNIVERSE
 
 
@@ -307,7 +325,8 @@ def _score(stats: dict) -> tuple[int, list[dict], bool, float] | None:
     comps.append({"name": "RSI placement", "points": pts, "max_points": 15, "detail": detail})
 
     dd = stats.get("max_dd_1y_pct")
-    pts = round(_clamp01((60 - abs(dd or 60)) / 50) * 15) if dd is not None else 0
+    # not `abs(dd or 60)`: that read a 0.0 drawdown (at its high all year) as 60%
+    pts = round(_clamp01((60 - abs(dd)) / 50) * 15) if dd is not None else 0
     comps.append({"name": "Drawdown resilience", "points": pts, "max_points": 15,
                   "detail": f"worst 1y drawdown {dd:.0f}%" if dd is not None else "no drawdown history"})
 
@@ -497,7 +516,7 @@ def build_research() -> dict:
     for sym in sorted(s for s in held if s and s not in universe_syms):
         f = rh_analytics.get_fundamentals_cached(sym)
         if f and rh_analytics._f(f.get("total_revenue")):
-            extra.append((sym, f.get("name") or sym, f.get("sector") or "Unknown"))
+            extra.append((sym, f.get("name") or sym, canonical_sector(f.get("sector"))))
     extra_syms = {e[0] for e in extra}
 
     # ── pass 1: momentum + fundamentals + DCF per name ──────────────────────
@@ -764,65 +783,3 @@ def get_factor_performance() -> dict:
     does each price factor's top quintile actually beat its bottom quintile?"""
     return read_json(config.RH_SNAPSHOT_PATH.parent / "factor_performance.json",
                      default={"factors": [], "available": False}) or {"factors": []}
-
-
-def research_symbol(sym: str) -> dict:
-    """Run the full screen on ANY ticker (the ad-hoc 'research my own companies'
-    box) — not limited to the universe. A single-symbol LIVE fundamentals fetch
-    is fine (one call, no 429 storm). Same row shape as the universe, or an error."""
-    sym = (sym or "").strip().upper()
-    if not sym or not all(c.isalnum() or c in ".-" for c in sym) or len(sym) > 8:
-        return {"error": "invalid symbol"}
-    spy = rh_analytics._series("SPY")
-    stats = rh_analytics.symbol_stats(sym, spy)
-    scored = _score(stats)
-    if scored is None:
-        return {"symbol": sym, "error": f"no price history for {sym} (unknown ticker or no data)"}
-    score, comps, parabolic, mom_cov = scored
-    d = rh_analytics.get_prices(sym)
-    closes = (d or {}).get("closes") or []
-    last = float(closes[-1]) if closes else None
-    fund = rh_analytics.get_fundamentals(sym)        # live fetch OK for one symbol
-    dcf = (rh_dcf.dcf_value(fund, last, stats.get("beta_1y")) if fund
-           else {"available": False, "reason": "no fundamentals"})
-    _arch = (dcf or {}).get("archetype")
-    _ai = rh_ai_reads.for_screen()
-    factors = {
-        "value": rh_factors.value(fund, last, dcf),  # no sector context (single name)
-        "quality": rh_factors.quality(fund, _arch),
-        "growth": rh_factors.growth(fund, _arch),
-        "momentum": {"score": score, "coverage": mom_cov, "components": comps},
-        "analyst": rh_factors.analyst(fund, last),
-        "ai": rh_ai_reads.factor(_ai.get("reads", {}).get(sym), _ai.get("coverage_ok", False),
-                                 _ai.get("pool", 0), _ai.get("universe", 0)),
-    }
-    fac_news = rh_factors.news([n.get("title") for n in rh_analytics.get_news(sym, 8)])
-    if fac_news.get("score") is not None:
-        factors["news"] = fac_news
-    comp, parts = rh_factors.composite(factors)
-    fund_cov = rh_factors.fundamental_coverage(factors)
-    conf, conf_label, conf_why = rh_factors.confidence(factors, dcf, parabolic=parabolic)
-    factors["composite"] = {"score": comp, "weights": parts,
-                            "fundamental_coverage": round(fund_cov, 2),
-                            "confidence": conf, "confidence_label": conf_label,
-                            "confidence_notes": conf_why}
-    headline = comp if comp is not None else score
-    snap = brokerage.snapshot()
-    held = {p.get("symbol") for p in snap.get("positions") or []}
-    return {
-        "symbol": sym, "name": fund.get("name") or sym, "sector": fund.get("sector"),
-        "last": rh_analytics._f(last), "held": sym in held,
-        "score": headline, "tier": rh_factors.tier(headline, conf),
-        "stage": ("pre-revenue" if (_arch == "PRE_PROFIT"
-                  and (not rh_analytics._f(fund.get("total_revenue")) or rh_analytics._f(fund.get("total_revenue")) < 1e6))
-                  else "pre-profit" if _arch == "PRE_PROFIT" else None),
-        "confidence": conf, "confidence_label": conf_label, "confidence_notes": conf_why,
-        "rank_score": rh_factors.rank_score(headline, conf),
-        "factors": factors,
-        "dcf": dcf,                                  # full DCF for the single name
-        "news_sentiment": fac_news,
-        "value": _value_signals(last, closes, stats, fund),
-        "signals": {k: stats.get(k) for k in _SIGNAL_KEYS},
-        "generated_at": rh_analytics._utcnow_iso(),
-        "disclaimer": "Multi-factor + DCF screen — not investment advice.",
-    }

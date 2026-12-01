@@ -37,7 +37,16 @@ INPUTS = {
 
 
 CENTRES = ("DCF!D110", "DCF!D120", "DCF!D130")
-GRID = "=(SUMPRODUCT($C$80:$J$80/(1+$A110)^$C$81:$J$81)+$J$80*(1+D$109)/($A110-D$109)-$C$91)/$C$93"
+
+
+def grid(cell, centre):
+    """A sensitivity cell's formula: WACC from its row label (column A, left of
+    the table), terminal growth from its column label (three rows above the centre)."""
+    _, x, y = cd._xy(cell)
+    _, _, cy = cd._xy(centre)
+    col, hdr = cd._n_to_col(x), cy - 3
+    return (f"=(SUMPRODUCT($C$80:$J$80/(1+$A{y})^$C$81:$J$81)+$J$80*(1+{col}${hdr})/($A{y}-{col}${hdr})"
+            f"-$C$91)/$C$93")
 
 
 def _cells(price, wacc, tg, full=True):
@@ -54,9 +63,9 @@ def _cells(price, wacc, tg, full=True):
             "DCF!C89": {"value": 21000.0, "formula": "=C87/(1+C60)^4.5"},
             "DCF!D30": {"value": 5250.0, "formula": None}})
         for centre in CENTRES:
-            c[centre] = {"value": price, "formula": GRID}
+            c[centre] = {"value": price, "formula": grid(centre, centre)}
             for i, n in enumerate(cd.neighbours(centre)):
-                c[n] = {"value": price + (i + 1) * 1.5, "formula": GRID}
+                c[n] = {"value": price + (i + 1) * 1.5, "formula": grid(n, centre)}
     return c
 
 
@@ -191,7 +200,7 @@ def test_a_centre_outside_a_working_grid_is_rejected():
     """All three centres pointing at one cell, or at `=C95+0`."""
     kw = _good()
     for n in cd.neighbours("DCF!D110"):
-        kw["base"]["cells"][n] = {"value": 36.0, "formula": GRID}       # a flat table
+        kw["base"]["cells"][n] = {"value": 36.0, "formula": grid(n, "DCF!D110")}   # a flat table
     out = cd.evaluate(**kw)
     assert out["verdict"] == "FAIL" and any("not inside a working grid" in e for e in out["errors"])
     kw = _good()
@@ -375,3 +384,62 @@ def test_tools_use_only_the_standard_library_and_openpyxl():
         for banned in ("loguru", "requests", "deep_dcf", "config.settings", "pandas", "numpy"):
             assert f"import {banned}" not in src and f"from {banned}" not in src, (name, banned)
     assert importlib.util.find_spec("recalc") is not None
+
+
+def test_a_centre_that_scales_the_answer_cell_is_not_a_recalculation():
+    """`=C95*1` in the centre with `=C95+k` around it: a varying grid of formulas
+    that recalculates nothing. Each cell must read its own row and column labels."""
+    kw = _good()
+    kw["base"]["cells"]["DCF!D110"]["formula"] = "=C95*1"
+    for k, n in enumerate(cd.neighbours("DCF!D110")):
+        kw["base"]["cells"][n]["formula"] = f"=C95+{k + 1}"
+    out = cd.evaluate(**kw)
+    assert out["verdict"] == "FAIL"
+    assert any("DCF!D110" in e and "own row value" in e for e in out["errors"]), out["errors"]
+    kw = _good()                                    # a real centre among fake neighbours
+    for k, n in enumerate(cd.neighbours("DCF!D120")):
+        kw["base"]["cells"][n]["formula"] = f"=$C$95*1.0{k + 1}"
+    assert any("DCF!D120 is not inside a working grid" in e for e in cd.evaluate(**kw)["errors"])
+
+
+@pytest.mark.parametrize("formula, refs", [
+    ("=IF($C112-F$108<=0.0025,\"n/m\",(SUMPRODUCT($D$80:$M$80,1)-$C$13)/$C$9)",
+     {(3, 112), (6, 108), (3, 13), (3, 9)}),
+    ("=SensCalc!$B$5+'DCF'!A1+LOG10(2)+SUM(D5:D9)", {(1, 1)}),
+    ("=C95*1", {(3, 95)}),
+])
+def test_formula_refs_reads_single_cells_on_the_sheet(formula, refs):
+    assert cd.formula_refs(formula, "DCF") == refs
+
+
+def _net_debt(kw, nd):
+    """Move net debt consistently in every case (the bridge keeps holding)."""
+    for name, price in (("base", 36.0), ("bear", 24.0), ("bull", 48.0)):
+        kw[name]["cells"]["DCF!C91"]["value"] = nd
+        kw[name]["cells"]["DCF!C90"]["value"] = price * 600.0 + nd
+    kw["base"]["cells"]["DCF!C89"]["value"] = 0.72 * kw["base"]["cells"]["DCF!C90"]["value"]
+
+
+@pytest.mark.parametrize("nd, why", [(0.0, "is 0.00x"), (-7500.0, "opposite sign"), (18750.0, "is 2.50x")])
+def test_a_net_debt_that_is_zero_flipped_or_far_off_is_rejected(nd, why):
+    kw = _good()
+    _net_debt(kw, nd)
+    out = cd.evaluate(**kw)
+    assert out["verdict"] == "FAIL" and any("net debt" in e and why in e for e in out["errors"]), out["errors"]
+    kw["summary"]["net_debt_explanation"] = "Adds $11.2B of operating leases and a $0.05B minority interest."
+    out = cd.evaluate(**kw)                         # explained: allowed, and the reason is kept
+    assert out["verdict"] == "PASS", out["errors"]
+    assert any("operating leases" in w for w in out["warnings"])
+
+
+def test_a_net_debt_gap_that_is_moderate_or_immaterial_only_warns():
+    kw = _good()
+    _net_debt(kw, 11250.0)                          # 1.5x: leases folded in, plausibly
+    out = cd.evaluate(**kw)
+    assert out["verdict"] == "PASS" and any("net debt" in w for w in out["warnings"])
+    kw = _good()
+    kw["inputs"]["capital_structure"]["net_debt"] = -2e8   # small net cash; the model says small debt
+    _net_debt(kw, 150.0)
+    out = cd.evaluate(**kw)
+    assert out["verdict"] == "PASS", out["errors"]
+

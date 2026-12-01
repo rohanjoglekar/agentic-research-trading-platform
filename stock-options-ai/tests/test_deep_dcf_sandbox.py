@@ -191,6 +191,14 @@ def test_negative_or_non_numeric_cost_is_not_trusted(s):
     assert (out["cost_usd"], out["cost_source"]) == (5.0, "assumed_cap")
 
 
+def test_an_infinite_cost_is_not_trusted(s):
+    run_dir = sandbox.make_run_dir(s, "ACME", "20261115-040404-ACME")
+    _fake_claude(s, "cat > /dev/null\necho '{\"type\":\"result\",\"total_cost_usd\":Infinity}'\n")
+    out = sandbox.run_claude(s, run_dir=run_dir, model="m", budget_usd=5.0, prompt="p",
+                             system_prompt="s", api_key="k")
+    assert (out["cost_usd"], out["cost_source"]) == (5.0, "assumed_cap")
+
+
 def test_missing_key_or_missing_binary_never_starts(s):
     run_dir = sandbox.make_run_dir(s, "ACME", "20261115-040404-ACME")
     with pytest.raises(sandbox.SandboxError):
@@ -245,3 +253,57 @@ def test_dedicated_key_wins_and_placeholders_are_ignored(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEP_DCF_ANTHROPIC_API_KEY", "your_key_here")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-dummy")
     assert st.api_key() == ("", "")
+
+
+def test_a_sandboxed_child_is_refused_without_setpriv(tmp_path, monkeypatch):
+    """--no-new-privs was applied only `if setpriv:`; without it a setuid
+    binary could hand the model's commands privileges back."""
+    monkeypatch.delenv("DEEP_DCF_UNSANDBOXED", raising=False)
+    st = make_settings(tmp_path)
+    monkeypatch.setattr(sandbox, "_ids", lambda s: (os.getuid(), os.getgid()))
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
+    started = []
+    monkeypatch.setattr(sandbox.subprocess, "Popen", lambda *a, **k: started.append(a))
+    with pytest.raises(sandbox.SandboxError, match="setpriv"):
+        sandbox.run_cmd(st, ["true"], cwd=tmp_path, env={}, timeout=5)
+    assert started == []
+    assert any("setpriv" in p for p in sandbox.preflight(st, "batch", start_processes=False))
+
+
+def test_the_loopback_probe_sees_an_open_loopback(s):
+    """Unsandboxed, the child is this user, for whom loopback is open."""
+    import sys
+
+    (s.venv_bin / "python3").symlink_to(sys.executable)
+    assert sandbox.loopback_reachable(s) is True
+
+
+@pytest.mark.parametrize("reachable, refused", [(True, True), (None, True), (False, False)])
+def test_the_agentic_engine_is_refused_while_the_sandbox_user_has_loopback(tmp_path, monkeypatch,
+                                                                           reachable, refused):
+    """The model's Bash has the sandbox user's network: the dashboard API on
+    loopback takes requests without a login."""
+    monkeypatch.delenv("DEEP_DCF_UNSANDBOXED", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    st = make_settings(tmp_path)
+    for d in (st.sandbox_home, st.runs_dir, st.tools_dir, st.skill_dir / "scripts", st.venv_bin):
+        d.mkdir(parents=True, exist_ok=True)
+    (st.venv_bin / "python3").write_text("")
+    for f in (st.tools_dir / "recalc.py", st.tools_dir / "check_delivery.py", st.skill_dir / "SKILL.md",
+              st.skill_dir / "scripts" / "validate_dcf.py", tmp_path / "fake_claude"):
+        f.write_text("")
+    monkeypatch.setattr(sandbox, "_ids", lambda s: (os.getuid(), os.getgid()))
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "run_cmd", lambda *a, **k: sandbox.ProcResult(0, "", "", False, 0.1))
+    monkeypatch.setattr(sandbox, "loopback_reachable", lambda s: reachable)
+    problems = sandbox.preflight(st, "agentic")
+    assert any("loopback" in p for p in problems) == refused, problems
+    assert not any("loopback" in p for p in sandbox.preflight(st, "batch"))   # runs no model commands
+
+
+def test_no_claim_of_a_network_block_remains():
+    from deep_dcf import prompt
+
+    assert "no network" not in prompt.SYSTEM_PROMPT and "Do not use the network" in prompt.SYSTEM_PROMPT
+    assert "NOT closed" in sandbox.__doc__
+

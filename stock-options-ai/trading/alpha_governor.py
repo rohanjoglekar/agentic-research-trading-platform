@@ -117,19 +117,35 @@ def _load_history(cfg: dict, limit: int = 2000) -> list:
     return rows
 
 
+def _trading_days(pts: list) -> int:
+    """Distinct weekdays (UTC date of `as_of`) that carry a history point."""
+    days = set()
+    for r in pts:
+        try:
+            d = dt.date.fromisoformat(str(r.get("as_of", ""))[:10])
+        except ValueError:
+            continue
+        if d.weekday() < 5:
+            days.add(d)
+    return len(days)
+
+
 def _perf_summary(hist: list) -> dict:
-    """Active return vs SPY + drawdown from the equity/SPY history (rebased to 100)."""
-    pts = [r for r in hist if r.get("equity")]
+    """Active return vs SPY + drawdown from the equity/SPY history (rebased to 100).
+
+    Strategy, SPY and drawdown all use the SAME points: those carrying both an
+    equity and a SPY price. (The SPY return used to skip spy-less points while
+    the strategy return started from the first point of all.)"""
+    pts = [r for r in hist if r.get("equity") and r.get("spy")]
     n = len(pts)
+    days = _trading_days(pts)
     if n < 2:
-        return {"points": n, "strat_return_pct": 0.0, "spy_return_pct": 0.0,
+        return {"points": n, "days": days, "strat_return_pct": 0.0, "spy_return_pct": 0.0,
                 "active_return_pct": 0.0, "max_drawdown_pct": 0.0, "since": pts[0]["as_of"] if pts else None}
     e0 = float(pts[0]["equity"]) or 1.0
     strat = float(pts[-1]["equity"]) / e0 - 1.0
-    spy = 0.0
-    sp = [float(r["spy"]) for r in pts if r.get("spy")]
-    if len(sp) >= 2 and sp[0]:
-        spy = sp[-1] / sp[0] - 1.0
+    s0 = float(pts[0]["spy"]) or 1.0
+    spy = float(pts[-1]["spy"]) / s0 - 1.0
     peak, mdd = e0, 0.0
     for r in pts:
         eq = float(r["equity"])
@@ -137,6 +153,7 @@ def _perf_summary(hist: list) -> dict:
         mdd = min(mdd, eq / peak - 1.0)
     return {
         "points": n,
+        "days": days,
         "strat_return_pct": round(strat * 100, 2),
         "spy_return_pct": round(spy * 100, 2),
         "active_return_pct": round((strat - spy) * 100, 2),
@@ -154,11 +171,6 @@ def _book_summary(cfg: dict) -> dict:
         s = json.loads(st.read_text())
     except Exception:
         return {}
-    sectors: dict = {}
-    for t in s.get("target", []):
-        if t.get("sleeve") == "satellite":
-            sec = t.get("sector") or "?"
-            sectors[sec] = sectors.get(sec, 0) + 1
     return {
         "sleeves": s.get("sleeves", {}),
         "n_holdings": len(s.get("selected", [])),
@@ -253,9 +265,11 @@ def run(gcfg: dict, dry_run: bool = False) -> dict:
     book = _book_summary(cfg)
 
     # Not enough track record yet → do nothing (deterministic baseline holds).
-    if perf["points"] < int(gcfg.get("min_history_points", 4)):
+    # Counted in trading days, not points: the runner writes 3-4 points a day.
+    need_days = int(gcfg.get("min_history_days", 20))
+    if perf["days"] < need_days:
         rec = {"as_of": _now(), "mode": mode, "source": "insufficient_history",
-               "rationale": f"only {perf['points']} history points (<{gcfg.get('min_history_points',4)}) — policy unchanged",
+               "rationale": f"only {perf['days']} trading days of history (<{need_days}) — policy unchanged",
                "perf": perf, "changed": {}}
         _log(gcfg, rec)
         logger.info(f"ALPHA_GOVERNOR: {rec['rationale']}")
@@ -282,9 +296,13 @@ def run(gcfg: dict, dry_run: bool = False) -> dict:
     rec = {"as_of": _now(), "mode": mode, "source": source, "rationale": rationale,
            "perf": perf, "book": book, "changed": changed}
 
-    # Apply only in apply-mode AND only when something actually changed.
+    # Apply only in apply-mode AND only when something actually changed. Write only
+    # the knobs that differ from the ALPHA defaults: writing every knob pinned the
+    # defaults of the day, so a later edit to config/settings.py was silently
+    # overridden by the copy in alpha_policy.json.
     if mode == "apply" and changed:
-        _write_policy(cfg, new_knobs, rationale, source)
+        overrides = {k: v for k, v in new_knobs.items() if v != ALPHA.get(k)}
+        _write_policy(cfg, overrides, rationale, source)
         rec["applied"] = True
         logger.info(f"ALPHA_GOVERNOR [apply] wrote {len(changed)} knob change(s): "
                     f"{ {k: v['to'] for k, v in changed.items()} }")

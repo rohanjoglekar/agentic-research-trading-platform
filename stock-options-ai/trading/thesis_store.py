@@ -47,6 +47,8 @@ _MAX_CONVICTION_HISTORY = 40
 _MAX_LOG = 50
 # How far back the trend looks (number of conviction points).
 _TREND_WINDOW = 5
+# Status reads kept per ticker (each scan conviction / agent read appends one).
+_MAX_STATUS_READS = 20
 
 _VALID_STATUS = ("intact", "weakening", "broken")
 _VALID_IMPACT = ("strengthen", "neutral", "weaken", "break")
@@ -126,6 +128,29 @@ def _derive_status(conviction: Optional[int], history: list,
     if conviction <= 5 or (recent_peak - conviction) >= 2:
         return "weakening"
     return "intact"
+
+
+def _record_status_read(thesis: dict, source: str) -> None:
+    """Append the status this write arrived at as one READ. A broken status
+    lifts the covered-call cost-basis floor only after two reads in a row
+    (see broken_streak and covered_call_runner.thesis_posture)."""
+    thesis.setdefault("status_reads", []).append(
+        {"ts": _now(), "status": thesis.get("status"), "source": source})
+    thesis["status_reads"] = thesis["status_reads"][-_MAX_STATUS_READS:]
+
+
+def broken_streak(thesis: dict) -> int:
+    """How many of the most recent status reads in a row said "broken".
+    A file written before reads were kept counts its current status once."""
+    reads = (thesis or {}).get("status_reads")
+    if not reads:
+        return 1 if (thesis or {}).get("status") == "broken" else 0
+    n = 0
+    for r in reversed(reads):
+        if r.get("status") != "broken":
+            break
+        n += 1
+    return n
 
 
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
@@ -215,6 +240,8 @@ def upsert_from_scan(ticker: str, *, would_own: Optional[int],
 
     thesis["status"] = _derive_status(thesis.get("conviction"),
                                       thesis.get("conviction_history", []))
+    if conviction is not None:
+        _record_status_read(thesis, "scan")
     _save(thesis)
     return thesis
 
@@ -267,18 +294,19 @@ def record_agent_observation(ticker: str, *, event: str, impact: str = "neutral"
     thesis["status"] = _derive_status(thesis.get("conviction"),
                                       thesis.get("conviction_history", []),
                                       explicit=explicit)
+    if conviction is not None or explicit is not None:
+        _record_status_read(thesis, source)
     _save(thesis)
     return thesis
 
 
 # ─── reader (for the agent prompt) ───────────────────────────────────────────
 
-def _age_days(thesis: dict) -> Optional[int]:
+def _age_days(thesis: dict, field: str = "created") -> Optional[float]:
     try:
-        created = datetime.datetime.fromisoformat(
-            thesis["created"].replace("Z", "")
-        )
-        return (datetime.datetime.utcnow() - created).days
+        ts = datetime.datetime.fromisoformat(str(thesis[field]).replace("Z", ""))
+        age = (datetime.datetime.utcnow() - ts).total_seconds() / 86400.0
+        return int(age) if field == "created" else round(age, 2)
     except Exception:
         return None
 
@@ -312,6 +340,8 @@ def thesis_summary(ticker: str) -> Optional[dict]:
         "trend": conviction_trend(history),
         "status": thesis.get("status", "intact"),
         "age_days": _age_days(thesis),
+        "updated_age_days": _age_days(thesis, "updated"),
+        "broken_reads": broken_streak(thesis),
         "recent_events": recent_events,
         "scan_count": len([h for h in history if h.get("source") == "scan"]),
     }

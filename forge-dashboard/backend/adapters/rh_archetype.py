@@ -102,9 +102,7 @@ def cashflow_is_balance_sheet(fund: dict) -> bool:
     # breaker aimed at genuine balance-sheet float (IBKR: FCF/NI gap is customer
     # cash, SBC tiny — still fires; verified against the golden regression).
     sbc = _num(fund.get("sbc")) or 0.0
-    if (mf - max(sbc, 0.0)) <= 1.5 * mn:
-        return False
-    if mf <= 1.5 * mn:
+    if (mf - max(sbc, 0.0)) <= 1.5 * mn:          # also covers mf <= 1.5 x NI, since SBC >= 0
         return False
     mean_f = sum(fcf3) / len(fcf3)
     if mean_f == 0:

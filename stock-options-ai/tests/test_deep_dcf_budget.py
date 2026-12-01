@@ -63,14 +63,62 @@ def test_unsettled_run_counts_at_its_cap_and_settle_replaces_it(tmp_path):
     assert budget.spent_between(budget.load_ledger(p), start, end) == 3.21
 
 
-def test_run_belongs_to_the_cycle_it_was_reserved_in(tmp_path):
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "Infinity", None])
+def test_a_cost_that_is_not_a_number_is_booked_at_the_reservation(tmp_path, bad):
+    """One NaN or Infinity in the ledger makes load_ledger refuse the file, which
+    stops every later run. The run is booked at its worst case instead."""
     p = tmp_path / "ledger.jsonl"
+    now = _dt(2026, 11, 16)
+    budget.reserve(p, run_id="r1", symbol="ACME", model="m", trigger="T1", cap_usd=4, now=now)
+    budget.settle(p, run_id="r1", symbol="ACME", cost_usd=bad, cost_source="reported",
+                  status="accepted", now=now, duration_s=float("nan"))
+    entries = budget.load_ledger(p)                                   # still readable
+    start, end = budget.cycle_bounds(now, 15)
+    assert budget.spent_between(entries, start, end) == 4.0
+    assert entries[-1]["cost_source"] == "assumed_cap" and "duration_s" not in entries[-1]
+    ok, _, _ = budget.can_start(entries, now=now, ceiling=70, cycle_day=15, run_cap=4, pace=False)
+    assert ok
+
+
+def test_nothing_non_finite_is_ever_written(tmp_path):
+    p = tmp_path / "ledger.jsonl"
+    now = _dt(2026, 11, 16)
+    for cap in (float("nan"), float("inf"), -1):
+        with pytest.raises(ValueError):
+            budget.reserve(p, run_id="r1", symbol="A", model="m", trigger="T1", cap_usd=cap, now=now)
+    with pytest.raises(ValueError):                                   # nothing reserved to fall back on
+        budget.settle(p, run_id="r2", symbol="A", cost_usd=float("nan"), cost_source="reported",
+                      status="accepted", now=now)
+    assert budget.load_ledger(p) == []
+
+
+def test_a_run_reserved_before_a_rollover_counts_where_it_is_billed(tmp_path):
+    """A batch submitted an hour before the cycle rolls over is processed, and
+    billed, after it. It was charged to the old cycle only, so the new cycle
+    could spend its whole ceiling on top of it."""
+    p = tmp_path / "ledger.jsonl"
+    old, new = (_dt(2026, 10, 15), _dt(2026, 11, 15)), (_dt(2026, 11, 15), _dt(2026, 12, 15))
     budget.reserve(p, run_id="r1", symbol="A", model="m", trigger="T1", cap_usd=8,
                    now=_dt(2026, 11, 14, 23))
-    budget.settle(p, run_id="r1", symbol="A", cost_usd=4, cost_source="reported",
-                  status="accepted", now=_dt(2026, 11, 15, 1))          # settled after rollover
+    e = budget.load_ledger(p)                                           # still running at midnight
+    assert budget.spent_between(e, *old) == 8.0 and budget.spent_between(e, *new) == 8.0
+    assert not budget.can_start(e, now=_dt(2026, 11, 15, 1), ceiling=10, cycle_day=15, run_cap=4,
+                                pace=False)[0]
+    budget.settle(p, run_id="r1", symbol="A", cost_usd=4, cost_source="usage",
+                  status="accepted", now=_dt(2026, 11, 15, 6))          # collected after the rollover
     e = budget.load_ledger(p)
-    assert budget.spent_between(e, _dt(2026, 10, 15), _dt(2026, 11, 15)) == 4.0
+    assert budget.spent_between(e, *old) == 0.0 and budget.spent_between(e, *new) == 4.0
+    assert budget.cycle_summary(e, now=_dt(2026, 11, 20), ceiling=70, cycle_day=15)["runs"] == 1
+
+
+def test_a_run_never_settled_does_not_haunt_later_cycles(tmp_path):
+    p = tmp_path / "ledger.jsonl"
+    budget.reserve(p, run_id="r1", symbol="A", model="m", trigger="T1", cap_usd=8, now=_dt(2026, 11, 1))
+    budget.reserve(p, run_id="r2", symbol="B", model="m", trigger="T1", cap_usd=3, now=_dt(2026, 10, 20))
+    budget.settle(p, run_id="r2", symbol="B", cost_usd=2, cost_source="reported", status="accepted",
+                  now=_dt(2026, 11, 20))                                # a --recheck weeks later
+    e = budget.load_ledger(p)
+    assert budget.spent_between(e, _dt(2026, 10, 15), _dt(2026, 11, 15)) == 10.0
     assert budget.spent_between(e, _dt(2026, 11, 15), _dt(2026, 12, 15)) == 0.0
 
 

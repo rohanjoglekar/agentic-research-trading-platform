@@ -143,6 +143,38 @@ def test_cases_out_of_order_or_too_close_to_growth_are_rejected_before_any_build
     assert any("minus terminal growth" in e for e in bm.evaluate(low_beta, a)[1])
 
 
+def test_the_builder_refuses_what_the_acceptance_check_would_reject_after_payment():
+    """Terminal growth below 0 passed the builder (its floor was -1%) and WACC
+    above 16% was never checked; the acceptance check rejects both."""
+    a = answer()
+    a["scenarios"]["bear"]["terminal_growth"] = -0.005
+    assert any("terminal_growth must be a number in 0..0.045" in e for e in bm.validate(a)[1])
+    a, errs = bm.validate(answer())
+    assert errs == []
+    a["scenarios"]["bear"]["wacc_adjustment"] = 0.03
+    risky = {**mk(), "beta": 2.0}                          # CAPM 15.5% → bear ~16.6% after the add
+    assert any("bear: WACC" in e and "outside 5%-16%" in e for e in bm.evaluate(risky, a)[1])
+
+
+def test_the_builder_uses_the_runners_limits_when_given(monkeypatch):
+    a = answer()
+    a["scenarios"]["bear"]["terminal_growth"] = -0.005
+    monkeypatch.setenv("DCF_ACCEPT_JSON", json.dumps({**ACCEPT, "tg_min": -0.01}))
+    assert bm.validate(a)[1] == []
+
+
+def test_the_limits_the_prompt_states_are_the_configured_acceptance_limits():
+    from config.settings import DEEP_DCF
+    from deep_dcf import batch
+
+    for k, v in bm.ACCEPT_DEFAULTS.items():
+        assert DEEP_DCF["accept"][k] == v == cd.DEFAULT_ACCEPT[k], k
+    scen_props = batch.SCHEMA["properties"]["scenarios"]["properties"]["base"]["properties"]
+    assert "Between 0 and 0.045" in scen_props["terminal_growth"]["description"]
+    assert "between 0.05 and 0.16" in scen_props["wacc_adjustment"]["description"]
+    assert "between 5% and 16%" in batch.SYSTEM_PROMPT and "between 0% and 4.5%" in batch.SYSTEM_PROMPT
+
+
 # ── the workbook ────────────────────────────────────────────────────────────
 
 def _build(tmp_path, a=None):
@@ -176,6 +208,25 @@ def test_build_writes_a_workbook_the_checker_can_read(tmp_path):
             s2, c2 = n.split("!")
             assert str(wb[s2][c2].value).startswith("=")
     assert "steady compounder" in wb["Notes"]["B1"].value
+
+
+def test_every_sensitivity_cell_reads_its_own_row_and_column_labels(tmp_path):
+    """The rule the check applies to centres and their neighbours holds for
+    every cell of all three tables the builder writes, and the growth x margin
+    helper rows take their shifts from those labels."""
+    openpyxl = pytest.importorskip("openpyxl")
+    assert _build(tmp_path)["ok"]
+    wb = openpyxl.load_workbook(tmp_path / "model.xlsx")
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    for centre in summary["cells"]["sensitivity_centers"]:
+        sheet, cx, cy = cd._xy(centre)
+        for x in range(cx - 2, cx + 3):
+            for y in range(cy - 2, cy + 3):
+                f = wb[sheet].cell(row=y, column=x).value
+                assert cd.uses_its_headers(f, sheet, x, y, cx, cy), (centre, x, y, f)
+    sc = wb["SensCalc"]
+    shifts = [c.value for c in sc["B"] if isinstance(c.value, str) and c.value.startswith("=DCF!")]
+    assert len(shifts) == 5 + 25 and not any(isinstance(c.value, float) for c in sc["B"][2:])
 
 
 def test_build_values_come_from_the_mirror(tmp_path):

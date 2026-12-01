@@ -17,6 +17,15 @@ deployed construction logic — only the *ranking source* differs:
 Benchmark = SPY buy-and-hold over the same window (price return; both sides exclude
 dividends, so the comparison is apples-to-apples).
 
+Timing: the ranking uses closes up to day t and the book trades at the close of
+day t+1, the next session. (Trading at the close that made the signal is not
+something a live run can do.) Friction: modeled commission + slippage per side on
+traded notional (ALPHA transaction_cost_bps + slippage_bps).
+
+Survivorship: the universe is every symbol that has a price cache TODAY. Names that
+were delisted, acquired or dropped from the screen before today are missing, which
+flatters the result.
+
 Run (from stock-options-ai/, any env with numpy+pandas):
     python jobs/alpha_backtest.py
     python jobs/alpha_backtest.py --rebalance-days 21 --satellite 15 --core-weight 0.55
@@ -141,8 +150,16 @@ def rank_at(panel: pd.DataFrame, i: int, candidates: list[str], sectors: dict, c
 
 def simulate(panel: pd.DataFrame, sectors: dict, cfg: dict) -> dict:
     bench = cfg["benchmark"]
-    core_syms = [s.upper() for s in cfg.get("core_etfs", {})]
     reserve_etf = str(cfg.get("reserve_etf", "BIL")).upper()
+    # A core ETF with no price cache is a gap in the data, not a missed quote: let the
+    # core ETFs that have one carry the whole core. (build_target leaves an unpriced
+    # ETF's share in cash, which is right live, where the runner still holds it.)
+    core_all = {s.upper(): w for s, w in cfg.get("core_etfs", {}).items()}
+    core_have = {s: w for s, w in core_all.items() if s in panel.columns}
+    core_missing = sorted(set(core_all) - set(core_have))
+    if core_missing and core_have:
+        cfg = {**cfg, "core_etfs": core_have}
+    core_syms = list(core_have)
     candidates = [s for s in panel.columns
                   if s != bench and s not in core_syms and s != reserve_etf]
 
@@ -166,42 +183,54 @@ def simulate(panel: pd.DataFrame, sectors: dict, cfg: dict) -> dict:
     eq_curve, dates = [], []
     turnovers, rebal_dates = [], []
 
+    pending: dict | None = None               # target weights decided at a close, traded next session
+    last_weights: dict = {}
     for i in range(start, n):
         px = panel.iloc[i]
+        today = panel.index[i]
 
         def mv():
             return sum(sh * px[s] for s, sh in shares.items()
                        if s in px.index and not pd.isna(px[s]))
 
-        if i in rebal:
+        # 1) Trade yesterday's decision at today's close (t+1).
+        if pending is not None:
             equity = cash + mv()
-            ranked = rank_at(panel, i, candidates, sectors, cfg)
             prices_t = {}
-            for s in [r.symbol for r in ranked] + core_syms:
+            for s in set(pending) | set(shares):
                 v = px.get(s)
                 if v is not None and not pd.isna(v) and v > 0:
                     prices_t[s] = float(v)
-            today = panel.index[i]
-            held = {s for s, sh in shares.items() if sh > 0 and s not in anchors}
-            locked = {s for s in held if (today - first_held[s]).days < min_hold}
-            book = build_target(ranked, prices_t, equity, cfg, held=held, locked=locked)
-
-            tgt_dollars = book.dollars
+            tgt_dollars = {s: w * equity for s, w in pending.items() if prices_t.get(s)}
             traded = 0.0
-            for s in set(list(shares.keys()) + list(tgt_dollars.keys())):
-                cur = shares.get(s, 0.0) * (prices_t.get(s, px.get(s, 0.0) or 0.0))
-                tgt = tgt_dollars.get(s, 0.0)
-                traded += abs(tgt - cur)
+            for s in set(shares) | set(tgt_dollars):
+                cur = shares.get(s, 0.0) * prices_t.get(s, 0.0)
+                traded += abs(tgt_dollars.get(s, 0.0) - cur)
             cost = traded * cost_bps / 10_000.0
 
-            shares = {s: d / prices_t[s] for s, d in tgt_dollars.items() if prices_t.get(s)}
+            shares = {s: d / prices_t[s] for s, d in tgt_dollars.items()}
             first_held = {s: first_held.get(s, today) for s in shares if s not in anchors}
             cash = equity - sum(tgt_dollars.values()) - cost
             turnovers.append(traded / equity if equity else 0.0)
-            rebal_dates.append(panel.index[i])
+            rebal_dates.append(today)
+            last_weights, pending = pending, None
+
+        # 2) Decide at today's close, using only closes up to today.
+        if i in rebal and i + 1 < n:
+            equity = cash + mv()
+            ranked = rank_at(panel, i, candidates, sectors, cfg)
+            prices_sig = {}
+            for s in [r.symbol for r in ranked] + core_syms:
+                v = px.get(s)
+                if v is not None and not pd.isna(v) and v > 0:
+                    prices_sig[s] = float(v)
+            held = {s for s, sh in shares.items() if sh > 0 and s not in anchors}
+            locked = {s for s in held if (today - first_held[s]).days < min_hold}
+            book = build_target(ranked, prices_sig, equity, cfg, held=held, locked=locked)
+            pending = dict(book.weights)
 
         eq_curve.append(cash + mv())
-        dates.append(panel.index[i])
+        dates.append(today)
 
     strat = pd.Series(eq_curve, index=pd.DatetimeIndex(dates))
     spy = panel[bench].iloc[start:n]
@@ -211,6 +240,11 @@ def simulate(panel: pd.DataFrame, sectors: dict, cfg: dict) -> dict:
         "strat": strat, "spy": spy,
         "turnovers": turnovers, "rebal_dates": rebal_dates,
         "cap0": cap0, "n_rebal": len(rebal_dates),
+        "core_weight": float(cfg.get("core_weight", 0.0)),
+        "reserve": float(cfg.get("reserve_floor", 0.0)),
+        "core_missing": core_missing, "core_used": core_syms,
+        "reserve_priced": reserve_etf in panel.columns,
+        "last_weights": last_weights,
     }
 
 
@@ -229,6 +263,17 @@ def _stats(curve: pd.Series) -> dict:
             "final": curve.iloc[-1], "rets": rets}
 
 
+def _beta(sr: pd.Series, br: pd.Series) -> float:
+    """Beta of strategy returns on benchmark returns: covariance and variance from
+    the same np.cov matrix (ddof 1 for both)."""
+    c = np.cov(sr, br)
+    return float(c[0, 1] / c[1, 1]) if c[1, 1] > 0 else float("nan")
+
+
+def _posture(res: dict) -> str:
+    return f"core {res.get('core_weight', 0.0) * 100:.0f}%, reserve {res.get('reserve', 0.0) * 100:.0f}%"
+
+
 def report(res: dict, res_legacy: dict | None = None):
     s, b = _stats(res["strat"]), _stats(res["spy"])
     sr, br = s["rets"].align(b["rets"], join="inner")
@@ -238,7 +283,7 @@ def report(res: dict, res_legacy: dict | None = None):
     yrs = days / 365.25
     ann_active = (1 + s["total"]) ** (1 / yrs) - (1 + b["total"]) ** (1 / yrs) if yrs > 0 else float("nan")
     ir = ann_active / te if te > 0 else float("nan")
-    beta = np.cov(sr, br)[0, 1] / np.var(br) if np.var(br) > 0 else float("nan")
+    beta = _beta(sr, br)
     win = float((active > 0).mean())
     avg_turn = float(np.mean(res["turnovers"])) if res["turnovers"] else 0.0
 
@@ -270,18 +315,27 @@ def report(res: dict, res_legacy: dict | None = None):
         lg = _stats(res_legacy["strat"])
         print("-" * 68)
         print("  POSTURE COMPARISON (same ranking + friction, different sleeve mix)")
-        print(f"    Active-conviction (core ~12% + reserve)  total {pct(s['total'])}  "
+        print(f"    {'Active-conviction (' + _posture(res) + ')':<46}total {pct(s['total'])}  "
               f"vs SPY {pct(s['total']-b['total'])}")
-        print(f"    Legacy closet-index (core 55%)           total {pct(lg['total'])}  "
+        print(f"    {'Legacy closet-index (' + _posture(res_legacy) + ')':<46}total {pct(lg['total'])}  "
               f"vs SPY {pct(lg['total']-b['total'])}")
         edge = s["total"] - lg["total"]
         print(f"    → the active-conviction posture {'adds' if edge>=0 else 'subtracts'} "
               f"{pct(edge)} vs the old VOO-heavy book.")
     print("═" * 68)
+    if res.get("core_missing"):
+        print(f"  DATA: no price cache for {', '.join(res['core_missing'])} — "
+              f"{', '.join(res.get('core_used') or [])} carries the whole core.")
+    if res.get("reserve_priced") is False:
+        print("  DATA: no price cache for the reserve ETF — the reserve is held as cash.")
     print("  NOTE: ranking here is a point-in-time PRICE proxy (no fundamental")
     print("  lookahead); the live runner uses the full research composite (so the")
     print("  conviction/DCF tilt and the DYNAMIC reserve aren't exercised here — the")
-    print("  reserve is held flat). Window is short (1y caches). Illustrative.\n")
+    print("  reserve is held flat). Signals use day t's close; trades fill at the")
+    print("  next session's close, net of fees + slippage. SURVIVORSHIP BIAS: the")
+    print("  universe is whatever has a price cache today, so names delisted or")
+    print("  dropped before today are missing, which flatters the result. Window is")
+    print("  short (1y caches). Illustrative.\n")
 
 
 def main():

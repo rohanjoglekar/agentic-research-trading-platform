@@ -11,35 +11,36 @@ factor engine's sector-relative medians and the UI stay consistent.
 
 Run when constituents change (membership drifts a few names/quarter):
     cd forge-dashboard/backend && python build_universe.py
-Network egress with relaxed TLS is used ONLY to fetch this public list; the result
-is committed so the runtime never needs the network.
+The public constituents list is fetched over verified TLS. The output lands in
+forge-dashboard/data/universe/, which is runtime data and git-ignored (it is not
+in the repository): run this where the screen runs. Without stocks.json the
+screen falls back to its inline list.
 """
 from __future__ import annotations
 
 import csv
 import io
 import json
-import warnings
 from pathlib import Path
 
 import requests
 
-warnings.filterwarnings("ignore")
-
 OUT = Path(__file__).resolve().parents[1] / "data" / "universe"
 SP500_CSV = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"
 
-# GICS (Wikipedia/datahub) → the dashboard's existing sector labels.
+# GICS (Wikipedia/datahub) → the dashboard's sector labels, which are Yahoo
+# Finance's (adapters/rh_research.SECTORS). Financials and Materials used to keep
+# their GICS names, splitting each sector's medians in two.
 GICS_MAP = {
     "Information Technology": "Technology",
     "Health Care": "Healthcare",
-    "Financials": "Financials",
+    "Financials": "Financial Services",
     "Consumer Discretionary": "Consumer Cyclical",
     "Consumer Staples": "Consumer Defensive",
     "Communication Services": "Communication Services",
     "Industrials": "Industrials",
     "Energy": "Energy",
-    "Materials": "Materials",
+    "Materials": "Basic Materials",
     "Real Estate": "Real Estate",
     "Utilities": "Utilities",
 }
@@ -91,14 +92,14 @@ ETFS = [
     ("MDY", "SPDR S&P MidCap 400", "broad", "US Mid Cap"),
     # Sectors (SPDR Select)
     ("XLK", "Technology Select", "sector", "Technology"),
-    ("XLF", "Financials Select", "sector", "Financials"),
+    ("XLF", "Financials Select", "sector", "Financial Services"),
     ("XLE", "Energy Select", "sector", "Energy"),
     ("XLV", "Health Care Select", "sector", "Healthcare"),
     ("XLI", "Industrials Select", "sector", "Industrials"),
     ("XLY", "Cons. Discretionary Select", "sector", "Consumer Cyclical"),
     ("XLP", "Cons. Staples Select", "sector", "Consumer Defensive"),
     ("XLU", "Utilities Select", "sector", "Utilities"),
-    ("XLB", "Materials Select", "sector", "Materials"),
+    ("XLB", "Materials Select", "sector", "Basic Materials"),
     ("XLRE", "Real Estate Select", "sector", "Real Estate"),
     ("XLC", "Communication Svcs Select", "sector", "Communication Services"),
     # Style / factor
@@ -143,7 +144,7 @@ ETFS = [
 
 
 def fetch_sp500() -> dict:
-    r = requests.get(SP500_CSV, verify=False, timeout=30)
+    r = requests.get(SP500_CSV, timeout=30)
     r.raise_for_status()
     out = {}
     for row in csv.DictReader(io.StringIO(r.text)):

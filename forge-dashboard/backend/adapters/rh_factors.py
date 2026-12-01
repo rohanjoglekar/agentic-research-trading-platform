@@ -65,11 +65,6 @@ def _assemble(comps: list[dict]) -> tuple[int | None, float, list[dict]]:
     return score, round(coverage, 2), comps
 
 
-def _pct(x):
-    v = _num(x)
-    return None if v is None else round(v, 1)
-
-
 # ─── Quality: margins, returns, balance-sheet strength ───────────────────────
 def quality(fund: dict, archetype: str | None = None) -> dict:
     gm = _num(fund.get("gross_margin"))

@@ -375,6 +375,55 @@ def test_missing_operating_income_is_derived_from_pretax_plus_interest():
     assert inputs_mod.complete_years(st) == 5
 
 
+def test_the_gross_profit_build_goes_before_the_pretax_proxy():
+    """A filer that tags gross profit and SG&A but no operating income also
+    tags pre-tax income (nearly all do). The proxy ran first, so the cleaner
+    gross-profit build never fired: EBIT carried investment income and one-offs."""
+    facts = _pharma_facts()
+    us = facts["facts"]["us-gaap"]
+    for tag, vals in (("GrossProfit", [60, 66, 72, 78, 84]),
+                      ("SellingGeneralAndAdministrativeExpense", [30, 33, 36, 39, 42]),
+                      ("ResearchAndDevelopmentExpense", [10, 11, 12, 13, 14])):
+        us[tag] = {"units": {"USD": _annual(vals)}}
+    st = edgar.extract_statements(facts)
+    assert st["annual"]["operating_income"] == [20, 22, 24, 26, 28]       # not 22, 24, -2, 29, 31
+    assert st["derived"] == {"operating_income_from_gross_profit": [e for _, e in FY]}
+    assert st["tags"]["operating_income"] == [edgar.GP_BUILD]
+
+
+def _with_ytd(items, cur, prior):
+    """Annual facts plus a 10-Q half-year after the last fiscal year and the
+    same half a year earlier, so an LTM can be formed."""
+    return items + [_fact(cur, "2026-10-02", "2026-04-04", form="10-Q", filed="2026-10-29"),
+                    _fact(prior, "2025-09-26", "2025-03-29", form="10-Q", filed="2026-10-29")]
+
+
+def test_the_ltm_uses_the_same_order():
+    pre_tag = "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+    tags = {"Revenues": _with_ytd(_annual([100, 110, 120, 130, 140]), 75, 68),
+            pre_tag: _with_ytd(_annual([20, 22, -5, 26, 28]), 9, 14),
+            "InterestExpense": _with_ytd(_annual([2, 2, 3, 3, 3]), 2, 1),
+            "GrossProfit": _with_ytd(_annual([60, 66, 72, 78, 84]), 45, 41),
+            "SellingGeneralAndAdministrativeExpense": _with_ytd(_annual([30, 33, 36, 39, 42]), 22, 20)}
+    st = edgar.extract_statements(_facts(tags))
+    ltm = st["ltm"]["operating_income"]
+    assert ltm["value"] == (84 + 45 - 41) - (42 + 22 - 20) and ltm["derived"] == edgar.GP_BUILD
+    del tags["GrossProfit"]                                  # no gross profit: the proxy, as before
+    ltm = edgar.extract_statements(_facts(tags))["ltm"]["operating_income"]
+    assert ltm["value"] == (28 + 9 - 14) + (3 + 2 - 1) and ltm["derived"] == edgar.PRETAX_PROXY
+
+
+def test_the_model_is_told_the_gross_profit_build_was_used(tmp_path):
+    facts = _pharma_facts()
+    us = facts["facts"]["us-gaap"]
+    us["GrossProfit"] = {"units": {"USD": _annual([60, 66, 72, 78, 84])}}
+    us["SellingGeneralAndAdministrativeExpense"] = {"units": {"USD": _annual([30, 33, 36, 39, 42])}}
+    st = edgar.extract_statements(facts)
+    st["ltm"] = {"revenue": {"value": 5.25e9, "through": "2026-10-02"}}
+    notes = " | ".join(_build(tmp_path, statements=st)[0]["data_quality_notes"])
+    assert "derived as gross profit" in notes and "pre-tax income + interest" not in notes
+
+
 def test_a_tagged_operating_income_is_never_replaced():
     st = edgar.extract_statements(_pharma_facts(with_oi=True))
     assert st["annual"]["operating_income"] == [25, 26, 27, 28, 29]

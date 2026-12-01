@@ -67,6 +67,22 @@ def test_user_message_is_in_millions_and_never_leaks_targets():
     assert "2000000000" not in msg                     # no raw dollars
 
 
+def test_units_follow_the_field_not_the_size_of_the_number():
+    """`abs(x) >= 1e4` decided what was money: a raw $9,000 line stayed 9000 in
+    a message that says every money value is in $ millions."""
+    inputs = json.loads(json.dumps(INPUTS))
+    inputs["ttm"] = {"revenue": 2.0e9, "amortization_intangibles": 9000.0, "gross_margin": 0.58,
+                     "revenue_growth_yoy": 0.07}
+    inputs["annual"]["shares"] = {"diluted_shares": [99e6, 100e6], "eps_diluted": [4.1, 4.4]}
+    inputs["consensus"] = {"forward_eps": 3.1, "forward_pe": 18.5, "analyst_count": 31}
+    detail = json.loads(batch.user_message(inputs).split("Full reported data:\n", 1)[1])
+    assert detail["ttm"] == {"revenue": 2000.0, "amortization_intangibles": 0.009, "gross_margin": 0.58,
+                             "revenue_growth_yoy": 0.07}
+    assert detail["annual"]["shares"] == {"diluted_shares": [99.0, 100.0], "eps_diluted": [4.1, 4.4]}
+    assert detail["consensus"] == {"forward_eps": 3.1, "forward_pe": 18.5, "analyst_count": 31}
+    assert detail["annual"]["income_and_cash_flow"]["capex"] == [90.0, None]
+
+
 def test_history_ratios_are_precomputed():
     rows = batch.history_ratios(INPUTS)
     assert rows[1]["revenue_growth"] == round(1.95 / 1.8 - 1, 4)
@@ -129,3 +145,21 @@ def test_answers_are_parsed_or_classified():
     assert batch.parse_answer(_msg("not json"))[2] == "unparseable"
     assert batch.parse_answer(_msg("[1,2]"))[2] == "unparseable"
     assert batch.parse_answer(_msg(None))[2] == "unparseable"
+
+
+def test_the_default_universe_tiers_are_the_configured_ones(tmp_path, monkeypatch):
+    """config/settings.py added the pass tier; the dataclass default and the
+    fallback in load() still left it out."""
+    import config.settings as cs
+    from deep_dcf import config
+
+    assert make_settings(tmp_path).universe_tiers == tuple(cs.DEEP_DCF["universe_tiers"])
+    monkeypatch.setitem(cs.DEEP_DCF, "universe_tiers", None)
+    assert "pass" in config.load().universe_tiers
+
+
+def test_settings_carries_no_unused_accessor():
+    from deep_dcf import config
+
+    assert not hasattr(config.Settings, "acc")          # nothing called it; read s.accept[key]
+

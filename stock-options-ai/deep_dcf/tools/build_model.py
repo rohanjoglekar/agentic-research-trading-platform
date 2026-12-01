@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from datetime import date
@@ -42,10 +43,16 @@ SCALARS = ("tax_rate", "nwc_pct_of_revenue_change", "terminal_growth", "wacc_adj
 BOUNDS = {
     "revenue_growth": (-0.5, 1.5), "gross_margin": (0.0, 1.0), "operating_expense_pct": (0.0, 1.5),
     "da_pct": (0.0, 0.6), "capex_pct": (0.0, 0.8), "tax_rate": (0.0, 0.45),
-    "nwc_pct_of_revenue_change": (-1.0, 1.0), "terminal_growth": (-0.01, 0.045),
+    "nwc_pct_of_revenue_change": (-1.0, 1.0),
     "wacc_adjustment": (-0.03, 0.03), "pretax_cost_of_debt": (0.0, 0.2),
 }
-MIN_SPREAD = 0.02                # WACC − terminal growth, every scenario
+# The acceptance check's limits on terminal growth and WACC
+# (config/settings.py:DEEP_DCF["accept"]). An answer outside them can only be
+# rejected after it is paid for, so the builder applies the same ones, read
+# from DCF_ACCEPT_JSON (the runner's copy, set in the sandbox environment);
+# these defaults equal the settings and are what the batch prompt states.
+ACCEPT_DEFAULTS = {"wacc_min": 0.05, "wacc_max": 0.16, "tg_min": 0.0, "tg_max": 0.045,
+                   "min_wacc_tg_spread": 0.02}
 SENS_STEP_W = 0.005              # sensitivity axes
 SENS_STEP_G = 0.005
 SENS_GROWTH = (-0.02, -0.01, 0.0, 0.01, 0.02)
@@ -113,8 +120,23 @@ def clean_text(text, limit: int) -> str:
     return s.lstrip("=+-@ \t")[:limit]
 
 
-def validate(a) -> tuple[dict, list[str]]:
+def acceptance_limits() -> dict:
+    """ACCEPT_DEFAULTS, overridden by whatever DCF_ACCEPT_JSON sets."""
+    out = dict(ACCEPT_DEFAULTS)
+    try:
+        given = json.loads(os.environ.get("DCF_ACCEPT_JSON") or "{}")
+    except ValueError:
+        given = {}
+    if isinstance(given, dict):
+        for k in out:
+            if _num(given.get(k)) is not None:
+                out[k] = _num(given[k])
+    return out
+
+
+def validate(a, limits: dict | None = None) -> tuple[dict, list[str]]:
     """Check the model's JSON → (normalised assumptions, errors)."""
+    lim = limits or acceptance_limits()
     errs: list[str] = []
     if not isinstance(a, dict):
         return {}, ["assumptions must be a JSON object"]
@@ -145,8 +167,8 @@ def validate(a) -> tuple[dict, list[str]]:
             norm[key] = vals
         for key in SCALARS:
             x = _num(s.get(key))
-            lo, hi = BOUNDS[key]
-            if x is None or not lo <= x <= hi:
+            lo, hi = (lim["tg_min"], lim["tg_max"]) if key == "terminal_growth" else BOUNDS[key]
+            if x is None or not lo - 1e-12 <= x <= hi + 1e-12:
                 errs.append(f"scenarios.{name}.{key} must be a number in {lo:g}..{hi:g}")
                 continue
             norm[key] = x
@@ -186,13 +208,18 @@ def wacc_parts(mk: dict, cod: float, tax: float) -> dict:
             "wacc_pre": coe * we + atcod * (1.0 - we), "net_debt": net_debt}
 
 
-def scenario_value(mk: dict, s: dict, cod: float) -> dict:
+def scenario_value(mk: dict, s: dict, cod: float, limits: dict | None = None) -> dict:
     """Implied price for one scenario, exactly as the DCF sheet computes it."""
+    lim = limits or ACCEPT_DEFAULTS
     w = wacc_parts(mk, cod, s["tax_rate"])
     wacc = w["wacc_pre"] + s["wacc_adjustment"]
     g = s["terminal_growth"]
-    if wacc - g < MIN_SPREAD - 1e-12:
-        raise BuildError(f"WACC {wacc:.2%} minus terminal growth {g:.2%} is under {MIN_SPREAD:.0%}")
+    spread = lim["min_wacc_tg_spread"]
+    if wacc - g < spread - 1e-12:
+        raise BuildError(f"WACC {wacc:.2%} minus terminal growth {g:.2%} is under {spread:.0%}")
+    if not lim["wacc_min"] - 1e-9 <= wacc <= lim["wacc_max"] + 1e-9:
+        raise BuildError(f"WACC {wacc:.2%} (CAPM {w['wacc_pre']:.2%} plus wacc_adjustment "
+                         f"{s['wacc_adjustment']:+.2%}) is outside {lim['wacc_min']:.0%}-{lim['wacc_max']:.0%}")
     rev_prev = mk["revenue_m"]
     pv_sum, fcf = 0.0, 0.0
     for t in range(YEARS):
@@ -211,14 +238,14 @@ def scenario_value(mk: dict, s: dict, cod: float) -> dict:
             "pv_terminal_value": pv_tv, "tv_fraction": (pv_tv / ev) if ev else None}
 
 
-def evaluate(mk: dict, a: dict) -> tuple[dict, list[str]]:
+def evaluate(mk: dict, a: dict, limits: dict | None = None) -> tuple[dict, list[str]]:
     """Python values for all three cases + the economic sanity a model must
     clear before LibreOffice is worth starting."""
     errs: list[str] = []
     vals = {}
     for name in SCENARIOS:
         try:
-            vals[name] = scenario_value(mk, a["scenarios"][name], a["pretax_cost_of_debt"])
+            vals[name] = scenario_value(mk, a["scenarios"][name], a["pretax_cost_of_debt"], limits)
         except BuildError as e:
             errs.append(f"{name}: {e}")
     if errs:
@@ -511,7 +538,12 @@ def build_workbook(path: Path, inputs: dict, a: dict, mk: dict, meta: dict) -> d
          [f"={TG}{k * SENS_STEP_G:+.4f}" if k else f"={TG}" for k in (-2, -1, 0, 1, 2)],
          lambda i, j, w, g: f'=IF({w}-{g}<=0.0025,"n/m",{price_expr(w, g)})', '0.00%', '0.00%')
 
-    # 2. revenue growth x EBIT margin — every cell re-projects the cash flows
+    # 2. revenue growth x EBIT margin — every cell re-projects the cash flows.
+    # The helper rows take their shifts FROM the table's own row and column
+    # values, so a cell moves when its labels move. grid() puts the title on
+    # row r, the column values on r + 1 and the rows from r + 2.
+    g2_hdr = r + 1
+    g2_row = {i: r + 2 + i for i in range(len(SENS_GROWTH))}
     sc = b.wb.create_sheet("SensCalc")
     sc["A1"] = "Helper rows for the growth x margin sensitivity table on the DCF sheet (live formulas)."
     sc.column_dimensions["A"].width = 34
@@ -519,7 +551,7 @@ def build_workbook(path: Path, inputs: dict, a: dict, mk: dict, meta: dict) -> d
     rr = 3
     for i, dg in enumerate(SENS_GROWTH):
         sc[f"A{rr}"] = f"Revenue, growth shifted {dg * 100:+.0f} pts"
-        sc[f"B{rr}"] = dg
+        sc[f"B{rr}"] = f"=DCF!$C${g2_row[i]}"
         sc[f"C{rr}"] = "=DCF!$C$14"
         prev = "C"
         for col in COLS:
@@ -532,8 +564,8 @@ def build_workbook(path: Path, inputs: dict, a: dict, mk: dict, meta: dict) -> d
     for i, dg in enumerate(SENS_GROWTH):
         for j, dm in enumerate(SENS_MARGIN):
             sc[f"A{rr}"] = f"FCF, growth {dg * 100:+.0f} pts, margin {dm * 100:+.0f} pts"
-            sc[f"B{rr}"] = dg
-            sc[f"C{rr}"] = dm
+            sc[f"B{rr}"] = f"=DCF!$C${g2_row[i]}"
+            sc[f"C{rr}"] = f"=DCF!{COLS[j]}${g2_hdr}"
             rv = rev_rows[i]
             prev = "C"
             for col in COLS:
@@ -545,9 +577,12 @@ def build_workbook(path: Path, inputs: dict, a: dict, mk: dict, meta: dict) -> d
             fcf_rows[(i, j)] = rr
             rr += 1
 
-    def growth_margin_cell(i, j, _w, _g):
+    def growth_margin_cell(i, j, row_val, col_val):
+        # the helper row must be the one computed from this cell's own labels
+        assert (row_val, col_val) == (f"$C{g2_row[i]}", f"{COLS[j]}${g2_hdr}"), "grid layout moved"
         k = fcf_rows[(i, j)]
-        return "=" + price_expr(WACC, TG, f"SensCalc!$D${k}:${LAST}${k}", f"SensCalc!${LAST}${k}")
+        return (f"=IF(AND(SensCalc!$B${k}={row_val},SensCalc!$C${k}={col_val}),"
+                + price_expr(WACC, TG, f"SensCalc!$D${k}:${LAST}${k}", f"SensCalc!${LAST}${k}") + ",NA())")
 
     grid("SENSITIVITY: VALUE PER SHARE — REVENUE GROWTH SHIFT (rows) x EBIT MARGIN SHIFT (columns)",
          "growth \\ margin", list(SENS_GROWTH), list(SENS_MARGIN), growth_margin_cell, '+0.0%;-0.0%;0.0%',
@@ -650,11 +685,12 @@ def build(workdir: Path, inputs_path: Path, assumptions_path: Path) -> dict:
     inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
     raw = json.loads(assumptions_path.read_text(encoding="utf-8"))
     meta_in = raw.get("_meta") if isinstance(raw, dict) else None
-    a, errs = validate(raw)
+    limits = acceptance_limits()
+    a, errs = validate(raw, limits)
     if errs:
         return {"ok": False, "errors": errs, "values": {}}
     mk = market_inputs(inputs)
-    vals, errs = evaluate(mk, a)
+    vals, errs = evaluate(mk, a, limits)
     if errs:
         return {"ok": False, "errors": errs, "values": {}}
     meta = {"model": clean_text((meta_in or {}).get("model") or "Claude", 40),

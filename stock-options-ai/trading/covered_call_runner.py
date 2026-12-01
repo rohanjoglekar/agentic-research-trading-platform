@@ -23,6 +23,7 @@ guardrails. Buy-to-close management is deterministic profit-taking.
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import re
 from typing import Optional
@@ -35,7 +36,8 @@ from config.settings import (
     COVERED_CALLS,
     ETF_BLOCKLIST,
 )
-from trading.alpaca_executor import build_occ
+from trading.alpaca_executor import (OCCParseError, build_occ, is_occ, looks_like_option,
+                                     parse_occ)
 
 
 # Provider switch (reversible + safe): COVERED_CALLS_LLM_PROVIDER ∈ {gemini, anthropic},
@@ -51,74 +53,148 @@ def _cc_provider() -> str:
     return os.getenv("COVERED_CALLS_LLM_PROVIDER", "gemini").strip().lower()
 
 
-_OCC_RE = re.compile(r"^([A-Z0-9]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
-
-
 def _occ_parse(occ: str) -> Optional[dict]:
-    m = _OCC_RE.match(occ or "")
-    if not m:
+    """The shared parse_occ (trading/alpaca_executor.py); None when unparseable."""
+    try:
+        return parse_occ(occ)
+    except OCCParseError:
         return None
-    root, yy, mm, dd, cp, strike = m.groups()
-    return {
-        "ticker": root,
-        "expiration": f"20{yy}-{mm}-{dd}",
-        "type": "C" if cp == "C" else "P",
-        "strike": int(strike) / 1000.0,
-    }
 
 
 def _is_occ(sym: str) -> bool:
-    return bool(_OCC_RE.match(sym or ""))
+    """Is this an OPTION symbol (vs shares)? True for anything the shared
+    parser accepts AND for a symbol too long to be a ticker that it rejects —
+    that one is logged and, since _occ_parse gives None for it, ignored by
+    every caller, never mistaken for a share lot."""
+    if is_occ(sym):
+        return True
+    if looks_like_option({"symbol": sym}):
+        logger.error(f"[CC] unparseable option symbol {sym!r} — ignored")
+        return True
+    return False
 
 
 # ─── Effective cost basis ─────────────────────────────────────────────────────
 
 def _banked_premium(rec: dict) -> float:
-    """Dollar premium an order record actually BANKED — 0.0 unless it filled.
+    """Dollar premium an order record actually BANKED — 0.0 unless (part of) it filled.
 
-    Only status == "filled" counts (reconcile_order_statuses keeps these live);
-    never-filled / canceled / rejected / resting orders and error-marked records
-    must not move the effective cost basis — counting them deflated the
-    covered-call hard floor with premium that was never collected. Prefers the
-    real fill price; limit_price is only a fallback for filled records missing it.
+    Counts the FILLED quantity (filled_qty, which reconcile_order_statuses keeps
+    live): a partly filled order banked premium on what filled — also once it was
+    cancelled or expired — and used to count nothing. A record without filled_qty
+    counts its qty only at status "filled". Never-filled / canceled / rejected /
+    resting orders and error-marked records must not move the effective cost
+    basis — counting them deflated the covered-call hard floor with premium that
+    was never collected. Prefers the real fill price; limit_price is only a
+    fallback for filled records missing it.
     """
     if rec.get("error"):
         return 0.0
-    if (rec.get("status") or "").lower() != "filled":
-        return 0.0
-    px = rec.get("filled_avg_price") or rec.get("limit_price")
-    qty = rec.get("qty")
+    status = (rec.get("status") or "").lower()
     try:
-        if px and qty:
-            return float(px) * 100 * int(qty)
+        filled = float(rec.get("filled_qty")) if rec.get("filled_qty") not in (None, "") else None
+    except (TypeError, ValueError):
+        filled = None
+    if filled is None:
+        if status != "filled":
+            return 0.0
+        filled = rec.get("qty")
+    px = rec.get("filled_avg_price") or rec.get("limit_price")
+    try:
+        if px and filled and float(filled) > 0:
+            return float(px) * 100 * float(filled)
     except (TypeError, ValueError):
         pass
     return 0.0
 
 
-def effective_cost_basis(ticker: str, raw_basis: float, shares: int, state: dict) -> float:
-    """Raw assignment price minus net option premium collected on this ticker.
-
-    The wheel's real break-even: every premium banked on a name (the CSP rounds
-    that led to assignment + every covered call since) lowers the effective cost
-    of the shares. Net credit = FILLED sell-to-open premiums − FILLED
-    buy-to-close debits, spread across the current share count.
-    """
+def _lifetime_credit(ticker: str, state: dict, cc_only: bool = False) -> float:
+    """Net premium ever BANKED on this ticker: filled sell-to-open premiums −
+    filled buy-to-close debits (cc_only: covered calls only)."""
     ticker = (ticker or "").upper()
     credit = 0.0
-    for rec in (state.get("orders") or []) + (state.get("cc_orders") or []):
-        if (rec.get("symbol") or "").upper() != ticker:
-            continue
-        credit += _banked_premium(rec)
-    for rec in (state.get("closes") or []):
+    opens = state.get("cc_orders") or []
+    if not cc_only:
+        opens = (state.get("orders") or []) + opens
+    for rec in opens:
+        if (rec.get("symbol") or "").upper() == ticker:
+            credit += _banked_premium(rec)
+    for rec in state.get("closes") or []:
         if (rec.get("ticker") or "").upper() != ticker:
             continue
+        if cc_only and rec.get("strategy") != "CC":
+            continue
         credit -= _banked_premium(rec)
-    per_share = credit / max(int(shares), 1)
+    return credit
+
+
+def _premium_pool(ticker: str, shares: int, state: dict) -> dict:
+    """The premium that belongs to the shares held NOW, per ticker.
+
+    state["premium_pool"][T] = {shares, credit, cc_credit, seen_total, seen_cc}.
+    Each call adds the premium banked since the last call (lifetime totals −
+    seen_*) to the pool, after first shrinking the pool in proportion when
+    the share count fell: premium attributable to shares that were called
+    away or sold leaves with them. The old basis divided ALL premium ever
+    banked by the CURRENT share count (3 lots at $50 with $750 → 47.50; after
+    two lots were called away the last lot showed 42.50). A cycle that ends
+    with no shares empties the pool (retire_premium_pools). Calling it twice
+    with the same share count changes nothing.
+    """
+    t = (ticker or "").upper()
+    shares = max(0, int(shares))
+    pools = state.setdefault("premium_pool", {})
+    total = _lifetime_credit(t, state)
+    cc_total = _lifetime_credit(t, state, cc_only=True)
+    pool = pools.get(t)
+    if pool is None:
+        # First sight: history before this point is not split by lot.
+        pool = {"shares": shares, "credit": total, "cc_credit": cc_total,
+                "seen_total": total, "seen_cc": cc_total}
+    else:
+        prev = int(pool.get("shares") or 0)
+        if prev > 0 and shares < prev:
+            keep = shares / prev
+            pool["credit"] = float(pool.get("credit") or 0.0) * keep
+            pool["cc_credit"] = float(pool.get("cc_credit") or 0.0) * keep
+        pool["credit"] = float(pool.get("credit") or 0.0) + total - float(pool.get("seen_total") or 0.0)
+        pool["cc_credit"] = (float(pool.get("cc_credit") or 0.0) + cc_total
+                             - float(pool.get("seen_cc") or 0.0))
+        pool["seen_total"], pool["seen_cc"] = total, cc_total
+        pool["shares"] = shares
+    pools[t] = pool
+    return pool
+
+
+def retire_premium_pools(held: dict, state: dict) -> None:
+    """Sync every pool with the share counts held now ({TICKER: shares}); a
+    ticker no longer held ends its cycle — its pool drops to zero, and premium
+    banked after this (the next CSP round) starts the next cycle."""
+    pools = state.setdefault("premium_pool", {})
+    for t in list(pools):
+        if t not in held:
+            _premium_pool(t, 0, state)
+    for t, n in held.items():
+        _premium_pool(t, n, state)
+
+
+def effective_cost_basis(ticker: str, raw_basis: float, shares: int, state: dict) -> float:
+    """Raw assignment price minus the premium banked on the shares held now.
+
+    The wheel's real break-even: the premium banked on a name (the CSP rounds
+    that led to assignment + every covered call since) lowers the effective cost
+    of the shares. `shares` must be the shares HELD (not net of resting sells):
+    the pool (see _premium_pool) shrinks when the count falls.
+    """
+    pool = _premium_pool(ticker, shares, state)
+    per_share = float(pool["credit"]) / max(int(shares), 1)
     return max(0.01, float(raw_basis) - per_share)
 
 
 # ─── Discover coverable share lots ────────────────────────────────────────────
+
+class CoverCheckUnavailable(RuntimeError):
+    """The resting-order view the cover checks need could not be read."""
 
 def find_coverable_lots(trader, state: dict) -> list[dict]:
     """Live Alpaca STOCK positions with ≥100 uncovered shares.
@@ -150,7 +226,8 @@ def find_coverable_lots(trader, state: dict) -> list[dict]:
             continue
         if qty < 100 or raw_basis <= 0 or current <= 0:
             continue
-        stock_lots[sym] = {"shares": qty, "raw_basis": raw_basis, "current_price": current}
+        stock_lots[sym] = {"shares": qty, "held": qty, "raw_basis": raw_basis,
+                           "current_price": current}
 
     # resting sell-to-open call orders also cover shares; resting PLAIN-STOCK
     # sell orders (share-exit stops from step 1.5, manual sells) REMOVE shares —
@@ -174,7 +251,12 @@ def find_coverable_lots(trader, state: dict) -> list[dict]:
                 except (TypeError, ValueError):
                     pass
     except Exception as e:
-        logger.warning(f"[CC] open-orders cover check failed: {e}")
+        # FAIL CLOSED: without the resting sell-call orders we cannot tell
+        # covered shares from free ones, and writing on top of a resting call
+        # leaves a naked call. No new covered calls this run.
+        logger.error(f"[CC] open-orders cover check failed ({e}) — no covered calls "
+                     f"written this run (fail-closed)")
+        return []
 
     out: list[dict] = []
     for sym, info in stock_lots.items():
@@ -182,7 +264,7 @@ def find_coverable_lots(trader, state: dict) -> list[dict]:
         lots = (info["shares"] - cov) // 100
         if lots < 1:
             continue
-        eff = effective_cost_basis(sym, info["raw_basis"], info["shares"], state)
+        eff = effective_cost_basis(sym, info["raw_basis"], info["held"], state)
         out.append({
             "symbol": sym,
             "shares": info["shares"],
@@ -204,16 +286,12 @@ _POSTURE_BUMP = {"intact": "weakening", "weakening": "broken", "broken": "broken
 
 
 def _cc_realized_credit(ticker: str, state: dict) -> float:
-    """Net covered-call premium BANKED on this ticker (filled STO − filled CC BTC)."""
-    ticker = (ticker or "").upper()
-    credit = 0.0
-    for rec in state.get("cc_orders") or []:
-        if (rec.get("symbol") or "").upper() == ticker:
-            credit += _banked_premium(rec)
-    for rec in state.get("closes") or []:
-        if (rec.get("ticker") or "").upper() == ticker and rec.get("strategy") == "CC":
-            credit -= _banked_premium(rec)
-    return credit
+    """Net covered-call premium BANKED on the shares held now (filled STO −
+    filled CC BTC), from the ticker's premium pool — not the lifetime sum."""
+    pool = (state.get("premium_pool") or {}).get((ticker or "").upper())
+    if pool is not None:
+        return float(pool.get("cc_credit") or 0.0)
+    return _lifetime_credit(ticker, state, cc_only=True)
 
 
 def _covered_share_counts(trader) -> dict:
@@ -239,7 +317,9 @@ def _covered_share_counts(trader) -> dict:
                     except (TypeError, ValueError):
                         pass
     except Exception as e:
-        logger.warning(f"[CC] open-orders cover check failed: {e}")
+        # FAIL CLOSED: shares under a resting sell-call order would look
+        # uncovered, and stopping them out leaves the call naked.
+        raise CoverCheckUnavailable(f"open-orders cover check failed: {e}") from e
     return covered
 
 
@@ -283,7 +363,11 @@ def manage_share_exits(trader, state: dict, *, execute: bool) -> tuple[list, dic
 
     now = datetime.datetime.utcnow()
     lots_meta = state.setdefault("share_lots", {})
-    covered = _covered_share_counts(trader)
+    try:
+        covered = _covered_share_counts(trader)
+    except CoverCheckUnavailable as e:
+        logger.error(f"[CC/exit] {e} — no share exits this run (fail-closed)")
+        return sold, overrides
     stop_pct = float(cfg.get("stop_below_basis_pct", 0.20))
     esc_days = int(cfg.get("escalate_after_days", 45))
     esc_income = float(cfg.get("escalate_min_monthly_income", 0.01))
@@ -344,19 +428,54 @@ def manage_share_exits(trader, state: dict, *, execute: bool) -> tuple[list, dic
 
 # ─── Thesis posture ───────────────────────────────────────────────────────────
 
+def _fresh_thesis(ticker: str) -> Optional[dict]:
+    """thesis_summary(ticker), or None when there is none or it was last
+    written more than COVERED_CALLS["thesis_max_age_days"] ago (a stale read
+    must not lift the floor, force an exit or block a ride)."""
+    from trading.thesis_store import thesis_summary
+    s = thesis_summary(ticker)
+    if not s:
+        return None
+    max_age = float(COVERED_CALLS.get("thesis_max_age_days", 14))
+    age = s.get("updated_age_days")
+    if age is None or age > max_age:
+        logger.info(f"[CC] {ticker}: thesis last updated "
+                    f"{'?' if age is None else f'{age:.0f}'}d ago (> {max_age:.0f}d) — ignored")
+        return None
+    return s
+
+
+def thesis_broken(ticker: str) -> tuple[bool, str]:
+    """(True, reason) when the fresh tracked thesis says broken — on ANY
+    number of reads. Used by the kill-switch ride, which fails closed."""
+    try:
+        s = _fresh_thesis((ticker or "").upper())
+    except Exception as e:
+        logger.debug(f"[CC] thesis lookup failed for {ticker}: {e}")
+        return False, ""
+    if s and (s.get("status") or "").lower() == "broken":
+        return True, (f"thesis status=broken ({s.get('broken_reads')} read(s), "
+                      f"conv={s.get('conviction')})")
+    return False, ""
+
+
 def thesis_posture(ticker: str) -> tuple[str, str]:
     """Return (posture, reason). posture ∈ {intact, weakening, broken}.
 
-    Prefers the thesis_store status/conviction; falls back to the scan's
-    would_own / Ollama quality_tag; defaults to neutral "weakening".
+    Prefers the thesis_store status/conviction — if it is fresh; falls back to
+    the scan's would_own / Ollama quality_tag; defaults to neutral "weakening".
+    A thesis-store "broken" lifts the cost-basis floor only once two status
+    reads in a row said so; a single broken read is held at "weakening".
     """
     ticker = (ticker or "").upper()
     try:
-        from trading.thesis_store import thesis_summary
-        s = thesis_summary(ticker)
+        s = _fresh_thesis(ticker)
         if s:
             status = (s.get("status") or "").lower()
             conv = s.get("conviction")
+            if status == "broken" and int(s.get("broken_reads") or 0) < 2:
+                return "weakening", (f"thesis status=broken on {s.get('broken_reads') or 0} "
+                                     f"read — needs 2 before the floor lifts (conv={conv})")
             if status in ("intact", "weakening", "broken"):
                 return status, f"thesis status={status} (conv={conv})"
             if conv is not None:
@@ -408,19 +527,44 @@ def _pick_expiration(client, symbol: str) -> tuple[Optional[str], Optional[int]]
     return min(pool, key=lambda c: abs(c[1] - target))
 
 
-def _build_candidates(client, symbol: str, lot: dict, posture: str) -> tuple[list[dict], Optional[str], Optional[int]]:
-    """OTM call candidates that pass the cost-basis floor + liquidity rules."""
+# Why _build_candidates found nothing. Only NONE_QUALIFY means a quoted chain
+# was actually evaluated; the rest are data problems (the options client
+# swallows API errors and returns empty chains), never a reason to sell.
+CHAIN_OK = "ok"
+CHAIN_NO_EXPIRATION = "no_expiration"
+CHAIN_FAILED = "chain_failed"
+CHAIN_EMPTY = "chain_empty"
+CHAIN_NO_QUOTES = "no_quotes"
+CHAIN_NONE_QUALIFY = "none_qualify"
+
+
+def _finite(v) -> Optional[float]:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _build_candidates(client, symbol: str, lot: dict, posture: str
+                      ) -> tuple[list[dict], Optional[str], Optional[int], str]:
+    """OTM call candidates that pass the cost-basis floor + liquidity rules.
+
+    Returns (candidates, expiration, dte, status); status is one of the CHAIN_*
+    values above and says whether an empty list is a real "nothing writable"
+    (CHAIN_NONE_QUALIFY: at least one call inside the OTM window had a finite,
+    positive bid and ask) or missing data."""
     exp, dte = _pick_expiration(client, symbol)
     if not exp:
-        return [], None, None
+        return [], None, None, CHAIN_NO_EXPIRATION
     try:
         chain = client.get_options_chain(symbol, exp)
     except Exception as e:
         logger.warning(f"[CC] chain failed for {symbol} {exp}: {e}")
-        return [], exp, dte
-    calls = chain.get("calls")
+        return [], exp, dte, CHAIN_FAILED
+    calls = (chain or {}).get("calls")
     if calls is None or getattr(calls, "empty", True):
-        return [], exp, dte
+        return [], exp, dte, CHAIN_EMPTY
 
     from strategies.covered_call import calculate_cc_metrics
 
@@ -435,16 +579,19 @@ def _build_candidates(client, symbol: str, lot: dict, posture: str) -> tuple[lis
     max_strike = current * (1.0 + COVERED_CALLS["max_otm_pct"])
 
     cands: list[dict] = []
+    quoted_in_window = 0
     for _, row in calls.iterrows():
-        try:
-            strike = float(row.get("strike", 0) or 0)
-            bid = float(row.get("bid", 0) or 0)
-            ask = float(row.get("ask", 0) or 0)
-        except (TypeError, ValueError):
-            continue
+        strike = _finite(row.get("strike"))
+        bid = _finite(row.get("bid"))
+        ask = _finite(row.get("ask"))
+        if strike is None or bid is None or ask is None:
+            continue   # unquoted (NaN/None) — never a candidate
         if strike <= 0 or bid <= 0 or ask <= 0:
             continue
-        if strike < floor or strike > max_strike:
+        if strike < just_otm or strike > max_strike:
+            continue
+        quoted_in_window += 1
+        if strike < floor:
             continue
         oi = int(row.get("openInterest", 0) or 0)
         vol = int(row.get("volume", 0) or 0) if pd.notna(row.get("volume")) else None
@@ -472,7 +619,9 @@ def _build_candidates(client, symbol: str, lot: dict, posture: str) -> tuple[lis
             "called_away_return": m["called_away_return_pct"] / 100.0,
             "open_interest": oi, "occ": build_occ(symbol, exp, "call", strike),
         })
-    return cands, exp, dte
+    if cands:
+        return cands, exp, dte, CHAIN_OK
+    return [], exp, dte, (CHAIN_NONE_QUALIFY if quoted_in_window else CHAIN_NO_QUOTES)
 
 
 def _rank_baseline(cands: list[dict], posture: str) -> dict:
@@ -561,6 +710,7 @@ def _gemini_pick_text(prompt: str, cfg: dict, symbol: str) -> Optional[str]:
         use_search=True,                 # matches the Claude call's web_search tool
         temperature=0.4,
         max_tokens=400,
+        timeout=cfg.get("timeout_s", 45),
     )
 
 
@@ -577,6 +727,7 @@ def _claude_pick_text(prompt: str, cfg: dict, symbol: str) -> Optional[str]:
         client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
         msg = client.messages.create(
             model=cfg["model"], max_tokens=400,
+            timeout=cfg.get("timeout_s", 45),
             tools=[{"type": "web_search_20250305", "name": "web_search",
                     "max_uses": cfg["web_search_max_uses"]}],
             messages=[{"role": "user", "content": prompt}],
@@ -618,11 +769,7 @@ def _parse_agent_pick(text: Optional[str], cands: list[dict], cfg: dict, symbol:
         return _KEEP_BASELINE
     strike = round(float(sm.group(1)), 2)
     by_strike = {round(c["strike"], 2): c for c in cands}
-    pick = by_strike.get(strike)
-    if not pick:
-        nearest = min(cands, key=lambda c: abs(c["strike"] - strike))
-        if abs(nearest["strike"] - strike) <= 0.51:
-            pick = nearest
+    pick = by_strike.get(strike)     # exact member of the set, or rejected (no snapping)
     if not pick:
         logger.info(f"[CC] {symbol} agent strike ${strike} not in candidate set — reject (keep/fallback)")
         return None
@@ -676,9 +823,18 @@ def _agent_pick(symbol: str, lot: dict, posture: str, cands: list[dict],
 def choose_cc(client, symbol: str, lot: dict, posture: str, *,
               use_agent: bool = True, thesis_text: Optional[str] = None) -> tuple[Optional[dict], bool]:
     """Return (pick, used_agent). pick is the chosen strike dict or None."""
-    cands, exp, dte = _build_candidates(client, symbol, lot, posture)
+    pick, used, _status = choose_cc_with_status(client, symbol, lot, posture,
+                                                use_agent=use_agent, thesis_text=thesis_text)
+    return pick, used
+
+
+def choose_cc_with_status(client, symbol: str, lot: dict, posture: str, *,
+                          use_agent: bool = True, thesis_text: Optional[str] = None
+                          ) -> tuple[Optional[dict], bool, str]:
+    """choose_cc plus the CHAIN_* status of the chain it evaluated."""
+    cands, exp, dte, status = _build_candidates(client, symbol, lot, posture)
     if not cands:
-        return None, False
+        return None, False, status
     baseline = _rank_baseline(cands, posture)
     pick = dict(baseline)
     pick["engine"] = "rules"
@@ -689,7 +845,28 @@ def choose_cc(client, symbol: str, lot: dict, posture: str, *,
         if ov:
             ov["engine"] = "agent"
             pick = ov
-    return pick, used
+    return pick, used, CHAIN_OK
+
+
+# ─── Submits whose outcome is unknown ─────────────────────────────────────────
+
+def _possibly_placed(exc: Exception) -> bool:
+    from trading.wheel_runner import _possibly_placed as pp  # lazy: avoid import cycle
+    return pp(exc)
+
+
+def _keep_possibly_placed(state: dict, bucket: str, rec: dict, exc: Exception, pending,
+                          occ: str, side: str, qty: int, limit: float) -> None:
+    """A timeout / 5xx may have been accepted: keep the record (status
+    "submit_unknown", looked up by client_order_id at the next reconcile) and
+    block a second submit of the same contract this run."""
+    from trading.alpaca_executor import option_client_order_id
+    rec["status"] = "submit_unknown"
+    rec["submit_error"] = str(exc)[:300]
+    rec["client_order_id"] = option_client_order_id(occ, side, qty, limit)
+    state.setdefault(bucket, []).append(rec)
+    if pending is not None:
+        pending.record(occ, side, qty)
 
 
 # ─── Management: buy-to-close winners ─────────────────────────────────────────
@@ -753,6 +930,8 @@ def manage_short_calls(trader, state: dict, *, execute: bool, pending=None) -> l
             logger.info(f"[CC] BTC {sym} qty {abs(qty)} @ ${limit} — {rec['reason']}")
         except Exception as e:
             logger.error(f"[CC] BTC {sym} failed: {e}")
+            if _possibly_placed(e):
+                _keep_possibly_placed(state, "closes", rec, e, pending, sym, "buy", abs(qty), limit)
     return closed
 
 
@@ -777,6 +956,27 @@ def run_covered_calls(trader, state: dict, *, regime: Optional[dict] = None,
 
     # 1) manage existing short calls (profit-take) — always runs
     result["closed"] = manage_short_calls(trader, state, execute=execute, pending=pending)
+
+    # 1.4) premium pools follow the shares held now (a ticker no longer held
+    # ends its cycle). An empty position list is not trusted to mean "flat":
+    # retiring on a glitch would throw away every lot's banked premium.
+    try:
+        held: dict = {}
+        positions = trader.list_positions() or []
+        for p in positions:
+            sym = (p.get("symbol") or "").upper()
+            if _is_occ(sym):
+                continue
+            try:
+                q = int(float(p.get("qty", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if q > 0:
+                held[sym] = q
+        if positions:
+            retire_premium_pools(held, state)
+    except Exception as e:
+        logger.warning(f"[CC] premium-pool sync failed (non-fatal): {e}")
 
     # 1.5) share-lot exits (stop / time+income escalation) BEFORE writing new
     # calls, so a stopped-out lot never gets a fresh call sold against it.
@@ -815,6 +1015,17 @@ def run_covered_calls(trader, state: dict, *, regime: Optional[dict] = None,
     agent_cfg = COVERED_CALLS.get("agent", {})
     agent_calls_left = int(agent_cfg.get("max_calls_per_run", 0)) if agent_cfg.get("enabled") else 0
 
+    # "Broken and unwritable" must be seen on two consecutive evaluations of
+    # the chain before the shares are sold (one bad print — a wide opening
+    # spread — is not enough). cc_eval_seq numbers the runs that reach here.
+    exit_cfg = COVERED_CALLS.get("share_exits") or {}
+    unwritable = state.setdefault("cc_unwritable", {})
+    eval_seq = int(state.get("cc_eval_seq") or 0) + 1
+    state["cc_eval_seq"] = eval_seq
+    _lot_syms = {l["symbol"] for l in lots}
+    for _gone in [t for t in unwritable if t not in _lot_syms]:
+        unwritable.pop(_gone, None)
+
     for lot in lots:
         sym = lot["symbol"]
         if sym in ETF_BLOCKLIST:
@@ -840,7 +1051,7 @@ def run_covered_calls(trader, state: dict, *, regime: Optional[dict] = None,
         except Exception:
             thesis_text = None
 
-        pick, used_agent = choose_cc(
+        pick, used_agent, chain_status = choose_cc_with_status(
             client, sym, lot, posture,
             use_agent=(agent_calls_left > 0), thesis_text=thesis_text,
         )
@@ -851,12 +1062,36 @@ def run_covered_calls(trader, state: dict, *, regime: Optional[dict] = None,
             # A broken name with NO writable call can't exit via assignment —
             # sell the uncovered shares directly instead of idling on a chain
             # that won't pay for the exit (share_exits.sell_when_broken_unwritable).
-            if (posture == "broken"
-                    and (COVERED_CALLS.get("share_exits") or {}).get("sell_when_broken_unwritable")):
+            # Only when a QUOTED chain was evaluated and found nothing, on two
+            # consecutive runs: an empty chain is a data problem, not a verdict.
+            if (posture == "broken" and exit_cfg.get("enabled")
+                    and exit_cfg.get("sell_when_broken_unwritable")):
+                if chain_status != CHAIN_NONE_QUALIFY:
+                    unwritable.pop(sym, None)
+                    result["skipped"].append({
+                        "symbol": sym,
+                        "reason": f"broken, chain not evaluated ({chain_status}) — no exit sell"})
+                    logger.warning(f"[CC] {sym}: broken but the chain was not evaluated "
+                                   f"({chain_status}) — not selling shares on missing data")
+                    continue
+                prev = unwritable.get(sym) or {}
+                streak = (int(prev.get("count") or 0) + 1
+                          if prev.get("seq") == eval_seq - 1 else 1)
+                unwritable[sym] = {"count": streak, "seq": eval_seq,
+                                   "ts": datetime.datetime.utcnow().isoformat() + "Z"}
+                if streak < 2:
+                    result["skipped"].append({
+                        "symbol": sym,
+                        "reason": "broken + no writable call (1st run) — exit sell needs a 2nd"})
+                    logger.info(f"[CC] {sym}: broken, no writable call — first sighting; "
+                                f"sells only if the next run agrees")
+                    continue
+                unwritable.pop(sym, None)
                 n = lot["uncovered_lots"] * 100
                 rec = _sell_shares(
                     trader, state, sym, n, lot["current_price"],
-                    f"broken thesis + no writable call ≥ min_premium — direct exit ({why})",
+                    f"broken thesis + no writable call ≥ min_premium on 2 runs — "
+                    f"direct exit ({why})",
                     execute,
                 )
                 result["share_sells"].append(rec)
@@ -869,6 +1104,7 @@ def run_covered_calls(trader, state: dict, *, regime: Optional[dict] = None,
             logger.info(f"[CC] {sym}: no valid strike (posture={posture}, {why})")
             continue
 
+        unwritable.pop(sym, None)
         qty = lot["uncovered_lots"]
         # Marketable sell limit: undercut the mid (mirrors the BTC side padding ×1.05
         # to fill) so the call actually fills instead of resting at mid and leaving the
@@ -919,5 +1155,8 @@ def run_covered_calls(trader, state: dict, *, regime: Optional[dict] = None,
         except Exception as e:
             result["skipped"].append({"symbol": sym, "reason": f"order failed: {e}"})
             logger.error(f"[CC] {sym} sell order failed: {e}")
+            if _possibly_placed(e):
+                _keep_possibly_placed(state, "cc_orders", rec, e, pending, pick["occ"], "sell",
+                                      qty, rec["limit_price"])
 
     return result

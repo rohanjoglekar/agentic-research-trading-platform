@@ -23,6 +23,9 @@ from pathlib import Path
 
 UTC = timezone.utc
 PACE_LOOKAHEAD = timedelta(days=7)
+# How long after its reservation a run's cost can still be billed: a batch is
+# processed within 24 hours of submission, an agentic run within its timeout.
+BILLING_WINDOW = timedelta(hours=25)
 
 
 class LedgerError(RuntimeError):
@@ -75,9 +78,20 @@ def load_ledger(path: Path) -> list[dict]:
     return out
 
 
+def _finite(value) -> float | None:
+    """`value` as a finite float, or None (NaN, ±Infinity, not a number)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _append(path: Path, entry: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
+    # allow_nan=False: a NaN or Infinity written here would make load_ledger
+    # refuse the whole file, and with it every later run. Raise instead.
+    line = json.dumps(entry, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line)
         fh.flush()
@@ -90,8 +104,11 @@ def reserve(path: Path, *, run_id: str, symbol: str, model: str, trigger: str,
     window and fast-lane caps count by lane, not by trigger: a sell-decision
     (T3) name is always first in the WEEKLY queue too, and counting by trigger
     let those runs escape the weekly cap."""
+    cap = _finite(cap_usd)
+    if cap is None or cap < 0:
+        raise ValueError(f"refusing to reserve {run_id} at {cap_usd!r}")
     _append(path, {"kind": "reserve", "run_id": run_id, "symbol": symbol, "model": model,
-                   "trigger": trigger, "lane": lane, "cost_usd": round(float(cap_usd), 4),
+                   "trigger": trigger, "lane": lane, "cost_usd": round(cap, 4),
                    "ts": now.astimezone(UTC).isoformat()})
 
 
@@ -107,11 +124,22 @@ def settle(path: Path, *, run_id: str, symbol: str, cost_usd: float, cost_source
            status: str, now: datetime, duration_s: float | None = None,
            detail: str | None = None) -> None:
     """Record the real cost of a reserved run. `cost_source` is "reported" when
-    the CLI told us, "assumed_cap" when it could not (timeout/crash)."""
+    the CLI told us, "assumed_cap" when it could not (timeout/crash).
+
+    A cost that is not a finite number (NaN or Infinity from a CLI's JSON, a
+    bug upstream) says nothing about what was spent, so the run is booked at
+    what it reserved: its worst case, the same as a run that never reported."""
+    cost = _finite(cost_usd)
+    if cost is None:
+        reserved = [e for e in load_ledger(path) if e["kind"] == "reserve" and e["run_id"] == run_id]
+        if not reserved:
+            raise ValueError(f"cost {cost_usd!r} for {run_id} is not a number and it has no reservation")
+        cost, cost_source = float(reserved[-1]["cost_usd"]), "assumed_cap"
+        detail = f"cost reported as {cost_usd!r}, booked at the reservation" + (f"; {detail}" if detail else "")
     entry = {"kind": "settle", "run_id": run_id, "symbol": symbol,
-             "cost_usd": round(max(float(cost_usd), 0.0), 4), "cost_source": cost_source,
+             "cost_usd": round(max(cost, 0.0), 4), "cost_source": cost_source,
              "status": status, "ts": now.astimezone(UTC).isoformat()}
-    if duration_s is not None:
+    if _finite(duration_s) is not None:
         entry["duration_s"] = round(float(duration_s), 1)
     if detail:
         entry["detail"] = str(detail)[:300]
@@ -125,15 +153,38 @@ def _runs(entries: list[dict]) -> dict[str, dict]:
     return runs
 
 
+def _billed_span(r: dict) -> tuple[datetime, datetime]:
+    """When this run's cost can be billed → (earliest, latest).
+
+    Settled: at the settle, which is when the work was done (capped at the end
+    of the billing window, so a later re-settle by --recheck does not move it).
+    Unsettled: any time from the reservation to the end of the window, so a
+    batch reserved an hour before a cycle rollover and billed after it counts
+    in the new cycle as well as the old one until it is settled."""
+    res, st = r.get("reserve"), r.get("settle")
+    if res is None:
+        t = _parse_ts(st["ts"])
+        return t, t
+    t0 = _parse_ts(res["ts"])
+    if st is None:
+        return t0, t0 + BILLING_WINDOW
+    t1 = max(min(_parse_ts(st["ts"]), t0 + BILLING_WINDOW), t0)
+    return t1, t1
+
+
+def _in_cycle(r: dict, start: datetime, end: datetime) -> bool:
+    lo, hi = _billed_span(r)
+    return lo < end and hi >= start
+
+
 def spent_between(entries: list[dict], start: datetime, end: datetime) -> float:
-    """Dollars attributable to [start, end). A run belongs to the cycle it was
-    RESERVED in and counts at its settled cost, or its full cap if unsettled."""
+    """Dollars attributable to [start, end): every run whose cost is or may be
+    billed in it (see _billed_span), at its settled cost, or its full cap if
+    unsettled."""
     total = 0.0
     for r in _runs(entries).values():
-        anchor = r.get("reserve") or r.get("settle")
-        if not (start <= _parse_ts(anchor["ts"]) < end):
-            continue
-        total += float((r.get("settle") or r["reserve"])["cost_usd"])
+        if _in_cycle(r, start, end):
+            total += float((r.get("settle") or r["reserve"])["cost_usd"])
     return round(total, 4)
 
 
@@ -171,8 +222,7 @@ def can_start(entries: list[dict], *, now: datetime, ceiling: float, cycle_day: 
 def cycle_summary(entries: list[dict], *, now: datetime, ceiling: float, cycle_day: int) -> dict:
     start, end = cycle_bounds(now, cycle_day)
     runs = _runs(entries)
-    in_cycle = [r for r in runs.values()
-                if start <= _parse_ts((r.get("reserve") or r.get("settle"))["ts"]) < end]
+    in_cycle = [r for r in runs.values() if _in_cycle(r, start, end)]
     settled = [r["settle"] for r in in_cycle if "settle" in r]
     return {
         "cycle_start": start.date().isoformat(), "cycle_end": end.date().isoformat(),

@@ -157,7 +157,10 @@ def build_inputs(*, symbol: str, research_row: dict, fund: dict, statements: dic
     annual = statements.get("annual") or {}
 
     # ── can we afford to trust this data? ───────────────────────────────────
-    derived = fill_operating_income(statements)
+    # extract_statements already built these where it could (gross profit first);
+    # statements from anywhere else are filled here
+    derived = sorted(set(fill_operating_income(statements))
+                     | set((statements.get("derived") or {}).get("operating_income_from_gross_profit") or []))
     if derived:
         notes.append("operating income is not tagged in XBRL for fiscal years ending "
                      f"{', '.join(derived)}; it was derived as gross profit − SG&A − R&D")

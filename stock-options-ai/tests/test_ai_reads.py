@@ -210,6 +210,37 @@ def test_api_errors_are_charged_at_their_worst_case_and_stop_the_run():
     assert tally["spent"] == pytest.approx(4 * airun.name_bound_usd(CFG)) and res["cost_assumed"]
 
 
+def test_an_interruption_while_a_chunk_is_submitted_still_counts_what_started(monkeypatch):
+    """The in-flight count was set after the whole chunk had been submitted. A
+    stop between two submits left requests running, and billed, with in_flight
+    0, so the caller settled below what was spent."""
+    started = []
+
+    class Pool:
+        def __init__(self, max_workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, n):
+            if started:
+                raise KeyboardInterrupt                  # systemctl stop, between two submits
+            started.append(n["symbol"])
+
+    monkeypatch.setattr(airun, "ThreadPoolExecutor", Pool)
+    names = airun.names_to_read(research("A", "B"), {}, {})
+    tally = {}
+    with pytest.raises(KeyboardInterrupt):
+        airun.run(FakeClient(), names, airun.empty_store(), fundamentals={}, cfg=CFG,
+                  limit_usd=airun.reservation_usd(2, CFG), tally=tally, save=lambda s: None,
+                  today="2026-11-22")
+    assert started and tally["in_flight"] >= len(started)
+
+
 def test_a_rejected_key_stops_at_once():
     e = RuntimeError("bad key")
     e.status_code = 401

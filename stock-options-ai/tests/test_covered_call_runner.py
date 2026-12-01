@@ -445,3 +445,201 @@ if __name__ == "__main__":
     print(f"\n{_passed} checks passed")
 
     print(f"\n{_passed} checks passed")
+
+
+# ─── broken + unwritable direct exit (audit item 6) ──────────────────────────
+
+class _SellingTrader(FakeTrader):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.share_sells = []
+
+    def submit_equity_qty(self, symbol, qty, side, time_in_force="day"):
+        self.share_sells.append({"symbol": symbol, "qty": qty, "side": side})
+        return {"id": f"eq-{len(self.share_sells)}", "status": "accepted"}
+
+
+class _ChainClient(FakeClient):
+    def __init__(self, calls=None, raise_chain=False):
+        self._calls = calls
+        self._raise = raise_chain
+
+    def get_options_chain(self, symbol, expiration):
+        if self._raise:
+            raise RuntimeError("Alpaca 429 rate limited")
+        return {"calls": self._calls if self._calls is not None else pd.DataFrame(),
+                "puts": pd.DataFrame()}
+
+
+def _penny_calls():
+    """A real, quoted chain in which no call clears min_premium ($0.05)."""
+    return pd.DataFrame([{"strike": k, "bid": 0.01, "ask": 0.03, "lastPrice": 0.02,
+                          "volume": 300, "openInterest": 500, "delta": 0.1}
+                         for k in (71.0, 73.0, 75.0)])
+
+
+def _broken_run(monkeypatch, client, state, trader=None):
+    monkeypatch.setattr(cc, "thesis_posture", lambda s: ("broken", "test: broken"))
+    import data.alpaca_options_client as aoc
+    monkeypatch.setattr(aoc, "AlpacaOptionsClient", lambda *a, **k: client)
+    cc.COVERED_CALLS["mode"] = "full_execute"
+    trader = trader or _SellingTrader(positions=[_stock_pos(100, avg=71.43)])
+    cc.run_covered_calls(trader, state)
+    return trader
+
+
+@pytest.mark.parametrize("client", [_ChainClient(raise_chain=True),   # rate limit / outage
+                                    _ChainClient(calls=None),          # empty chain
+                                    _ChainClient(calls=pd.DataFrame([  # unquoted rows
+                                        {"strike": 73.0, "bid": float("nan"),
+                                         "ask": float("nan"), "openInterest": 500}]))])
+def test_broken_name_is_not_sold_on_missing_chain_data(monkeypatch, client):
+    state = {}
+    for _ in range(3):
+        trader = _broken_run(monkeypatch, client, state)
+        assert trader.share_sells == [], "a data problem must never market-sell the lot"
+
+
+def test_broken_unwritable_sells_only_on_the_second_consecutive_run(monkeypatch):
+    state = {}
+    first = _broken_run(monkeypatch, _ChainClient(calls=_penny_calls()), state)
+    assert first.share_sells == []
+    second = _broken_run(monkeypatch, _ChainClient(calls=_penny_calls()), state)
+    assert second.share_sells == [{"symbol": "ACME", "qty": 100, "side": "sell"}]
+
+
+def test_a_data_gap_resets_the_unwritable_streak(monkeypatch):
+    state = {}
+    _broken_run(monkeypatch, _ChainClient(calls=_penny_calls()), state)
+    _broken_run(monkeypatch, _ChainClient(raise_chain=True), state)
+    third = _broken_run(monkeypatch, _ChainClient(calls=_penny_calls()), state)
+    assert third.share_sells == []
+
+
+def test_broken_unwritable_exit_obeys_share_exits_enabled(monkeypatch):
+    monkeypatch.setitem(cc.COVERED_CALLS["share_exits"], "enabled", False)
+    state = {}
+    for _ in range(3):
+        trader = _broken_run(monkeypatch, _ChainClient(calls=_penny_calls()), state)
+        assert trader.share_sells == []
+
+
+# ─── premium belongs to the shares held now (audit item 10) ─────────────────
+
+def _csp_fills(contracts=3, premium=2.50):
+    return {"orders": [{"symbol": "ACME", "filled_avg_price": premium, "qty": contracts,
+                        "status": "filled"}], "cc_orders": [], "closes": []}
+
+
+def test_called_away_lots_take_their_premium_with_them():
+    state = _csp_fills()                      # $750 banked on 3 lots bought at $50
+    ok("3 lots: 50 − 750/300", abs(cc.effective_cost_basis("ACME", 50.0, 300, state) - 47.50) < 1e-9)
+    # two lots called away: the last lot keeps its third of the premium
+    ok("1 lot left: still 47.50 (was 42.50)",
+       abs(cc.effective_cost_basis("ACME", 50.0, 100, state) - 47.50) < 1e-9)
+    # a covered call filled on the remaining lot lowers only that lot's basis
+    state["cc_orders"].append({"symbol": "ACME", "filled_avg_price": 1.00, "qty": 1,
+                               "status": "filled"})
+    ok("new CC credit goes to the held lot",
+       abs(cc.effective_cost_basis("ACME", 50.0, 100, state) - 46.50) < 1e-9)
+
+
+def test_a_new_cycle_does_not_inherit_the_last_ones_premium():
+    state = _csp_fills()
+    cc.effective_cost_basis("ACME", 50.0, 300, state)
+    cc.retire_premium_pools({}, state)        # every share called away — cycle over
+    state["orders"].append({"symbol": "ACME", "filled_avg_price": 1.00, "qty": 1,
+                            "status": "filled"})   # the next put round, then assignment
+    ok("new cycle: only the new round's premium",
+       abs(cc.effective_cost_basis("ACME", 48.0, 100, state) - 47.00) < 1e-9)
+
+
+def test_cc_income_for_escalation_is_per_cycle():
+    state = {"orders": [], "closes": [],
+             "cc_orders": [{"symbol": "ACME", "filled_avg_price": 1.00, "qty": 3,
+                            "status": "filled"}]}
+    cc.effective_cost_basis("ACME", 50.0, 300, state)
+    cc.effective_cost_basis("ACME", 50.0, 100, state)
+    ok("CC income shrinks with the lot", abs(cc._cc_realized_credit("ACME", state) - 100.0) < 1e-9)
+
+
+def test_a_resting_share_sell_does_not_consume_premium():
+    state = _csp_fills(contracts=2)           # $500 on 200 shares
+    trader = FakeTrader(positions=[_stock_pos(200, avg=50.0)],
+                        open_orders=[{"symbol": "ACME", "side": "sell", "qty": "100"}])
+    lots = cc.find_coverable_lots(trader, state)
+    ok("basis uses the shares held, not net of a resting sell",
+       lots and abs(lots[0]["effective_basis"] - 47.50) < 1e-9)
+    ok("pool still counts 200 shares", state["premium_pool"]["ACME"]["shares"] == 200)
+
+
+# ─── the agent timeout reaches both providers (audit item 15) ────────────────
+
+def test_cc_agent_timeout_is_passed_to_gemini_and_claude(monkeypatch):
+    import sys
+    import types
+    cfg = dict(cc.COVERED_CALLS["agent"], timeout_s=12)
+    seen = {}
+    monkeypatch.setattr(_GEM, lambda prompt, **kw: seen.setdefault("gemini", kw) and None)
+    cc._gemini_pick_text("p", cfg, "ACME")
+
+    class _Msgs:
+        def create(self, **kw):
+            seen["claude"] = kw
+            return types.SimpleNamespace(content=[])
+    fake = types.ModuleType("anthropic")
+    fake.Anthropic = lambda api_key=None: types.SimpleNamespace(messages=_Msgs())
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    monkeypatch.setattr(cc, "ANTHROPIC_API_KEY", "test-key")
+    cc._claude_pick_text("p", cfg, "ACME")
+
+    ok("gemini gets timeout_s", seen["gemini"].get("timeout") == 12)
+    ok("claude gets timeout_s", seen["claude"].get("timeout") == 12)
+
+
+# ─── cover checks fail closed (audit item 16) ────────────────────────────────
+
+class _NoOrdersTrader(_SellingTrader):
+    def list_open_orders(self):
+        raise RuntimeError("Alpaca 503 on GET /v2/orders")
+
+
+def test_no_call_is_written_when_resting_orders_are_unknown():
+    # 100 shares that may already sit under a resting sell-call order
+    t = _NoOrdersTrader(positions=[_stock_pos(100)])
+    ok("cover check failed → no coverable lots", cc.find_coverable_lots(t, {}) == [])
+
+
+def test_no_shares_are_stopped_out_when_resting_orders_are_unknown():
+    # price far below the share stop; a resting call order would make a sale naked
+    t = _NoOrdersTrader(positions=[_stock_pos(100, avg=71.43, cur=40.0)])
+    sold, _ = cc.manage_share_exits(t, {}, execute=True)
+    ok("cover check failed → no share sells", sold == [] and t.share_sells == [])
+
+
+# ─── partial fills bank premium (audit item 17) ──────────────────────────────
+
+def test_banked_premium_counts_the_filled_quantity():
+    ok("filled, no filled_qty → qty",
+       cc._banked_premium({"status": "filled", "qty": 3, "filled_avg_price": 1.0}) == 300)
+    ok("partly filled, still working → filled part",
+       cc._banked_premium({"status": "partially_filled", "qty": 3, "filled_qty": "1",
+                           "filled_avg_price": "1.00"}) == 100)
+    ok("partly filled, then cancelled → filled part",
+       cc._banked_premium({"status": "canceled", "qty": 3, "filled_qty": "2",
+                           "filled_avg_price": 1.0}) == 200)
+    ok("cancelled with nothing filled → 0",
+       cc._banked_premium({"status": "canceled", "qty": 3, "filled_qty": "0",
+                           "filled_avg_price": 1.0}) == 0)
+
+
+
+# ─── an out-of-set strike is rejected, not snapped (audit item 20) ──────────
+
+def test_agent_strike_outside_the_set_is_rejected_not_snapped():
+    cands = [{"strike": 73.0}, {"strike": 75.0}]
+    cfg = cc.COVERED_CALLS["agent"]
+    ok("75.5 is not in [73, 75] → rejected",
+       cc._parse_agent_pick("STRIKE: 75.5\nCONFIDENCE: 0.9", cands, cfg, "ACME") is None)
+    pick = cc._parse_agent_pick("STRIKE: $75.00\nCONFIDENCE: 0.9", cands, cfg, "ACME")
+    ok("75.00 is in the set → picked", pick is not None and pick["strike"] == 75.0)

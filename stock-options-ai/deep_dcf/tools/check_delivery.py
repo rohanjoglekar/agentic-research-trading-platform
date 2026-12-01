@@ -17,7 +17,8 @@ Because the model iterates against this check until it passes, the cheapest
 satisfies it. So the reported cells are also tied to EACH OTHER: in every case
 the implied price must equal (enterprise value − net debt) / shares, the cells
 must be distinct, and a sensitivity centre must be a real recalculation sitting
-in a grid whose neighbours differ from it.
+in a grid whose neighbours differ from it, each cell referencing its own row
+value (left of the table) and its own column value (above it).
 
 Command-line tool: stdout is its interface, so it prints rather than logs.
 """
@@ -53,6 +54,12 @@ _UNIT_FACTORS = (1.0, 1e3, 1e6, 1e9)                    # a model may be in $, $
 _BRIDGE_FACTORS = (1.0, 1e3, 1e6, 1e9, 1e-3, 1e-6, 1e-9)   # money unit ÷ share unit
 _BARE_REF = re.compile(r"^=\s*\+?\s*(?:(?:'[^']+'|[A-Za-z0-9_.]+)!)?\$?[A-Za-z]{1,3}\$?\d+\s*$")
 _COORD = re.compile(r"^([A-Z]{1,3})(\d+)$")
+# one cell reference inside a formula (not part of a range, a name or a function)
+_REF_IN_FORMULA = re.compile(r"(?<![A-Za-z0-9_.$:!'])(?:('[^']+'|[A-Za-z_][A-Za-z0-9_.]*)!)?"
+                             r"\$?([A-Z]{1,3})\$?([0-9]+)(?![A-Za-z0-9_(:!.])")
+_STRING = re.compile(r'"(?:[^"]|"")*"')
+NET_DEBT_MATERIAL = 0.05          # of market cap: a smaller gap cannot move the value much
+NET_DEBT_MAX_RATIO = 2.0
 EPS = 1e-9
 
 
@@ -98,6 +105,49 @@ def neighbours(ref: str) -> list[str]:
         if c >= 1 and r >= 1:
             out.append(f"{sheet}!{_n_to_col(c)}{r}")
     return out
+
+
+def _xy(ref: str) -> tuple[str, int, int]:
+    """'DCF!D110' → ('DCF', 4, 110)."""
+    sheet, coord = recalc.parse_cell(ref)
+    m = _COORD.match(coord)
+    return sheet, _col_to_n(m.group(1)), int(m.group(2))
+
+
+def formula_refs(formula: str, sheet: str) -> set[tuple[int, int]]:
+    """(column, row) of every single-cell reference to `sheet` in `formula`.
+    Range ends, other sheets, names, function names and text are not counted."""
+    out = set()
+    for m in _REF_IN_FORMULA.finditer(_STRING.sub('""', formula or "")):
+        on = m.group(1)
+        if on is None or on.strip("'") == sheet:
+            out.add((_col_to_n(m.group(2)), int(m.group(3))))
+    return out
+
+
+def uses_its_headers(formula: str, sheet: str, x: int, y: int, cx: int, cy: int) -> bool:
+    """Does the grid cell at (x, y), in the 5x5 table centred on (cx, cy),
+    reference its own row value (a cell in row y left of the table) and its own
+    column value (a cell in column x above it)? A cell that recalculates the
+    DCF for its row and column must read both; `=C95*1` reads neither."""
+    refs = formula_refs(formula, sheet)
+    return (any(r == y and c <= cx - 3 for c, r in refs)
+            and any(c == x and r <= cy - 3 for c, r in refs))
+
+
+def net_debt_problem(model_nd: float, raw_nd: float, market_cap: float | None) -> str | None:
+    """How the model's net debt (already in inputs.json units) disagrees with
+    inputs.json in a way that changes the answer: the opposite sign, or more
+    than NET_DEBT_MAX_RATIO times off either way (a zero included). None when
+    it agrees or the gap is under NET_DEBT_MATERIAL of the market cap."""
+    if market_cap and abs(model_nd - raw_nd) <= NET_DEBT_MATERIAL * market_cap:
+        return None
+    if model_nd * raw_nd < 0:
+        return "has the opposite sign to"
+    ratio = model_nd / raw_nd
+    if ratio > NET_DEBT_MAX_RATIO or ratio < 1.0 / NET_DEBT_MAX_RATIO:
+        return f"is {ratio:.2f}x"
+    return None
 
 
 def load_json(path: Path) -> dict:
@@ -279,17 +329,29 @@ def evaluate(summary: dict, inputs: dict, accept: dict, base: dict, bear: dict, 
             errors.append(f"sensitivity centre {ref} is just a reference ({formula}); every cell of a "
                           "sensitivity table must recalculate the DCF for its own row and column values")
             continue
+        sheet, cx, cy = _xy(ref)
+        if not uses_its_headers(formula, sheet, cx, cy, cx, cy):
+            errors.append(f"sensitivity centre {ref} ({formula[:80]}) does not reference its own row value "
+                          f"(a cell in row {cy} left of the table) and its own column value (a cell in "
+                          f"column {_n_to_col(cx)} above it); every cell of a sensitivity table must "
+                          "recalculate the DCF from the two values that label it")
+            continue
         if not _isnum(c.get("value")) or not _close(float(c["value"]), fv["base"], tol):
             errors.append(f"sensitivity centre {ref} = {c.get('value')!r} but the base implied price is "
                           f"{fv['base']:.4f}; the middle of each table must equal the base case")
             continue
-        around = [_cell(base, n) for n in neighbours(ref)]
-        varying = sum(1 for n in around if n.get("formula") and _isnum(n.get("value"))
-                      and not _close(float(n["value"]), float(c["value"]), 1e-4))
+        varying = 0
+        for n in neighbours(ref):
+            nc, (_, nx, ny) = _cell(base, n), _xy(n)
+            if (nc.get("formula") and _isnum(nc.get("value"))
+                    and not _close(float(nc["value"]), float(c["value"]), 1e-4)
+                    and uses_its_headers(nc["formula"], sheet, nx, ny, cx, cy)):
+                varying += 1
         if varying < 3:
             errors.append(f"sensitivity centre {ref} is not inside a working grid: only {varying} of the "
-                          "four cells around it are formulas with a different value. The centre must sit "
-                          "in the middle of a 5x5 table whose cells each recalculate the DCF")
+                          "four cells around it are formulas with a different value that reference their "
+                          "own row and column values. The centre must sit in the middle of a 5x5 table "
+                          "whose cells each recalculate the DCF")
 
     # ── economics ───────────────────────────────────────────────────────────
     if not (fv["bear"] < fv["bull"] and fv["bear"] <= fv["base"] <= fv["bull"]):
@@ -370,8 +432,23 @@ def evaluate(summary: dict, inputs: dict, accept: dict, base: dict, bear: dict, 
     if _isnum(raw_nd) and abs(raw_nd) > 0:
         nd_factor = _scaled_match(net_debt, float(raw_nd), 0.25)
         if nd_factor is None:
-            warnings.append(f"net debt in the model ({net_debt:g}) differs from inputs.json "
-                            f"net_debt ({raw_nd:g}) by more than 25%")
+            # Leases, minorities or preferred folded in can move net debt a long
+            # way legitimately; zero, the wrong sign or a multiple of it rarely
+            # can, and each moves the value per share by the whole gap.
+            mcap = (float(price) * float(raw_shares) if _isnum(price) and _isnum(raw_shares)
+                    and price > 0 and raw_shares > 0 else None)
+            problem = (net_debt_problem(net_debt * money_factor, float(raw_nd), mcap)
+                       if money_factor is not None else None)
+            note = summary.get("net_debt_explanation")
+            note = note.strip()[:300] if isinstance(note, str) and len(note.strip()) >= 20 else None
+            if problem and not note:
+                errors.append(f"net debt in the model ({net_debt:g}) {problem} inputs.json net_debt "
+                              f"({raw_nd:g}) — debt or cash is probably missing or swapped. If the "
+                              "difference is real (leases, minority interests, preferred stock folded "
+                              "in), say what it is in summary.net_debt_explanation")
+            else:
+                warnings.append(f"net debt in the model ({net_debt:g}) differs from inputs.json "
+                                f"net_debt ({raw_nd:g}) by more than 25%" + (f": {note}" if note else ""))
         elif money_factor is not None and nd_factor != money_factor:
             errors.append(f"net debt ({net_debt:g}) is in different units from revenue ({base_rev:g}): "
                           "one of them is off by a factor of a thousand or more")

@@ -451,3 +451,22 @@ def test_an_implied_wacc_inside_the_range_is_judged_on_its_value():
 def test_no_price_is_not_a_gate_failure():
     r = rh_dcf.dcf_value(_base(current_price=None), None)
     assert r["available"] and r["implied_wacc_pct"] is None and not _g5(r)
+
+
+def test_missing_inputs_are_not_reported_as_negative_cash_flow():
+    """No EBIT/D&A/capex split and no reported FCF used to come back as "owner
+    free cash flow ≤ 0" with a RED gate and LOW/ARTIFACT confidence: a data gap
+    graded as a broken business."""
+    f = _base(ticker="ACME", ebit=None, da_total=None, capex=None, free_cashflow=None)
+    r = rh_dcf.dcf_value(f, 100.0)
+    assert r["available"] is False and r["inputs_missing"] is True
+    assert r["reason"].startswith("inputs missing") and "≤ 0" not in r["reason"]
+    assert r["confidence"] == "N/A" and not any(g["level"] == "RED" for g in r["gates"])
+
+
+def test_a_real_negative_owner_fcf_is_still_a_red_gate():
+    f = _base(ticker="ACME", capex=7e9)                    # a build-out: capex above NOPAT + D&A
+    r = rh_dcf.dcf_value(f, 100.0)
+    assert r["available"] is False and "owner free cash flow ≤ 0" in r["reason"]
+    assert r["confidence"] == "LOW/ARTIFACT" and r["gates"][0]["id"] == "G9"
+

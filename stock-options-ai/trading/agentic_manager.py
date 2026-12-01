@@ -22,9 +22,9 @@ Every decision (including HOLDs) is appended to ``trader_state.json["agent_decis
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import re
-import time
 from typing import Optional
 
 from loguru import logger
@@ -48,22 +48,9 @@ _DEFAULT_AGENT_PROVIDER = "gemini"
 _GEMINI_MAX_TOKENS = 900
 
 
-# ─── OCC parsing (local copy — avoids importing wheel_runner at module load) ──
+# ─── OCC parsing: the shared parser beside build_occ ─────────────────────────
 
-def _occ_parse(occ: str) -> Optional[dict]:
-    """HOOD260618P00070000 → {ticker, expiration, type, strike}."""
-    try:
-        if len(occ) < 16:
-            return None
-        ticker = occ[:-15]
-        yymmdd = occ[-15:-9]
-        cp = occ[-9]
-        strike = int(occ[-8:]) / 1000
-        exp = f"20{yymmdd[:2]}-{yymmdd[2:4]}-{yymmdd[4:6]}"
-        return {"ticker": ticker, "expiration": exp,
-                "type": "P" if cp == "P" else "C", "strike": strike}
-    except Exception:
-        return None
+from trading.alpaca_executor import OCCParseError, parse_occ  # noqa: E402
 
 
 def _dte(expiration: str) -> Optional[int]:
@@ -105,8 +92,13 @@ def build_observation(p: dict, regime: dict) -> Optional[dict]:
     if qty >= 0 or avg <= 0 or cur <= 0:
         return None  # only manage short options
 
-    meta = _occ_parse(sym) or {}
-    if meta.get("type") != "P":
+    try:
+        meta = parse_occ(sym)
+    except OCCParseError as e:
+        logger.error(f"[Agent] {e} — short option SKIPPED from management this run "
+                     f"(kill-switch not evaluated)")
+        return None
+    if meta["type"] != "P":
         return None  # this manager handles short puts (the CSP wheel)
 
     captured = 1.0 - (cur / avg)          # 1.0 = premium decayed to $0 (max profit)
@@ -133,6 +125,21 @@ def _to_float(v) -> Optional[float]:
         return round(float(v), 2)
     except (TypeError, ValueError):
         return None
+
+
+def attach_candidate_fields(obs: dict, candidates: dict) -> dict:
+    """Copy the wheel-candidate signals (would_own, quality tag) onto ``obs``.
+
+    These come from local files (no network), so they are set for EVERY
+    position before its baseline is computed. The baseline's loss-threshold
+    rule reads them: without them a SPECULATIVE name at 3x entry rode
+    "(would_own=?, tag=?)" in the agentic modes where mode=off cuts it.
+    """
+    rec = candidates.get((obs.get("ticker") or "").upper(), {})
+    obs["would_own_score"] = rec.get("would_own")
+    obs["quality_tag"] = rec.get("quality_tag")
+    obs["would_own_fresh"] = bool(rec.get("would_own_fresh"))
+    return obs
 
 
 def enrich_observation(obs: dict, opt_client, candidates: dict) -> dict:
@@ -162,9 +169,7 @@ def enrich_observation(obs: dict, opt_client, candidates: dict) -> dict:
         obs["breakeven"] = round(strike - obs["entry_premium"], 2)
         obs["underlying_vs_breakeven_pct"] = round((px - obs["breakeven"]) / px, 4)
 
-    rec = candidates.get(ticker.upper(), {})
-    obs["would_own_score"] = rec.get("would_own")
-    obs["quality_tag"] = rec.get("quality_tag")
+    attach_candidate_fields(obs, candidates)
 
     # Prior Ollama research memo — the "outline" the agent verifies, not trusts.
     obs["prior_memo"] = None
@@ -432,6 +437,11 @@ def _parse_decision(text: str) -> Optional[dict]:
             roll_pct = float(rp.group(1))
         except ValueError:
             roll_pct = None
+        # The prompt asks for a fraction (0.08); a bare "8" means 8%, not 800%.
+        if roll_pct is not None and roll_pct > 1:
+            roll_pct = roll_pct / 100.0
+        if roll_pct is not None and not 0 <= roll_pct <= 1:
+            roll_pct = None
     rat = _RATIONALE_RE.search(text)
     rationale = rat.group(1).strip()[:600] if rat else ""
     ts = _THESIS_STATUS_RE.search(text)
@@ -451,18 +461,60 @@ def _parse_decision(text: str) -> Optional[dict]:
 
 # ─── Roll target selection ───────────────────────────────────────────────────
 
+def _finite_quote(row, key: str) -> Optional[float]:
+    """A chain cell as a finite float, else None (a NaN quote passes every <= test)."""
+    try:
+        v = float(row.get(key))
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _current_leg_ask(obs: dict, opt_client) -> Optional[float]:
+    """Live ask of the put being rolled — what buying it back actually costs.
+    None when the chain has no finite, positive ask for it."""
+    try:
+        chain = opt_client.get_options_chain(obs["ticker"], obs["expiration"])
+    except Exception as e:
+        logger.warning(f"[roll] current-leg chain failed for {obs['occ']}: {e}")
+        return None
+    puts = (chain or {}).get("puts")
+    if puts is None or getattr(puts, "empty", True):
+        return None
+    for _, row in puts.iterrows():
+        strike = _finite_quote(row, "strike")
+        if strike is None or abs(strike - float(obs["strike"])) > 1e-6:
+            continue
+        ask = _finite_quote(row, "ask")
+        return ask if ask is not None and ask > 0 else None
+    return None
+
+
 def find_roll_target(obs: dict, opt_client, extra_otm: Optional[float] = None) -> Optional[dict]:
-    """Find a further-OTM put to roll into for net credit. None if none qualifies."""
+    """Find a further-OTM put to roll into for net credit. None if none qualifies.
+
+    The credit is measured at the prices the two legs would actually trade:
+    the new leg's BID minus the current leg's live ASK (not mid against mark).
+    Rows without finite, positive quotes are skipped. The agent's extra OTM
+    bump is bounded by AGENT["roll"]["max_otm_bump"].
+    """
     cfg = AGENT["roll"]
     ticker = obs["ticker"]
     px = obs.get("underlying_price")
     cur_strike = obs.get("strike")
-    cost_to_close = obs["current_premium"]  # per share
     if not px or not cur_strike:
         return None
 
-    bump = max(cfg["min_otm_bump"], float(extra_otm or 0.0))
+    extra = float(extra_otm or 0.0)
+    if not math.isfinite(extra) or extra < 0:
+        extra = 0.0
+    bump = max(cfg["min_otm_bump"], min(extra, float(cfg.get("max_otm_bump", 0.25))))
     strike_ceiling = cur_strike * (1.0 - bump)  # new strike must be at/below this
+
+    cost_to_close = _current_leg_ask(obs, opt_client)  # per share, at the ask
+    if cost_to_close is None:
+        logger.info(f"[roll] {obs['occ']}: no live ask for the current leg — no roll")
+        return None
 
     try:
         exps = opt_client.get_options_expirations(ticker)
@@ -486,24 +538,25 @@ def find_roll_target(obs: dict, opt_client, extra_otm: Optional[float] = None) -
 
     best = None
     for _, row in puts.iterrows():
-        try:
-            strike = float(row.get("strike", 0))
-            bid = float(row.get("bid", 0))
-            ask = float(row.get("ask", 0))
-            oi = int(row.get("openInterest", 0) or 0)
-        except (TypeError, ValueError):
+        strike = _finite_quote(row, "strike")
+        bid = _finite_quote(row, "bid")
+        ask = _finite_quote(row, "ask")
+        oi = _finite_quote(row, "openInterest") or 0.0
+        if strike is None or bid is None or ask is None:
             continue
-        if strike <= 0 or strike > strike_ceiling or bid <= 0 or ask <= 0:
+        if strike <= 0 or strike > strike_ceiling or bid <= 0 or ask <= 0 or ask < bid:
             continue
         if oi < OPTIONS.get("min_open_interest", 0):
             continue
         mid = (bid + ask) / 2
-        credit = mid - cost_to_close            # per share, net of buying back current
+        credit = bid - cost_to_close            # per share: sell new at bid, buy old at ask
         if credit < cfg["min_credit_per_share"]:
             continue
         otm = (px - strike) / px
         cand = {"expiration": target_exp, "strike": round(strike, 2),
-                "premium": round(mid, 3), "credit_per_share": round(credit, 3),
+                "premium": round(mid, 3), "bid": round(bid, 3), "ask": round(ask, 3),
+                "close_ask": round(cost_to_close, 3),
+                "credit_per_share": round(credit, 3),
                 "otm_pct": round(otm, 4), "dte": _dte(target_exp)}
         # Prefer the furthest-OTM strike that still pays the required credit.
         if best is None or cand["otm_pct"] > best["otm_pct"]:
@@ -544,19 +597,21 @@ def _kill_switch_ride_ok(obs: dict, ride_ctx: Optional[dict]) -> tuple[bool, str
     if not cfg.get("enabled"):
         return False, "ride-through disabled"
 
-    from trading.wheel_runner import _is_wheel_candidate  # lazy: avoid cycle
-    keep, why = _is_wheel_candidate(obs["ticker"], {obs["ticker"].upper(): {
+    # The strict test: present, in-date would_own ≥ floor AND a clean tag.
+    from trading.wheel_runner import _is_fresh_wheel_candidate  # lazy: avoid cycle
+    keep, why = _is_fresh_wheel_candidate(obs["ticker"], {obs["ticker"].upper(): {
         "would_own": obs.get("would_own_score"),
         "quality_tag": obs.get("quality_tag"),
+        "would_own_fresh": obs.get("would_own_fresh"),
     }})
     if not keep:
-        return False, f"not a wheel candidate ({why})"
+        return False, f"not a fresh wheel candidate ({why})"
 
     if cfg.get("require_thesis_not_broken", True):
         try:
-            from trading.covered_call_runner import thesis_posture
-            posture, preason = thesis_posture(obs["ticker"])
-            if posture == "broken":
+            from trading.covered_call_runner import thesis_broken
+            broken, preason = thesis_broken(obs["ticker"])
+            if broken:
                 return False, f"thesis broken ({preason})"
         except Exception:
             pass  # no thesis signal ≠ broken — the candidate gate above holds
@@ -634,25 +689,49 @@ def apply_guardrails(obs: dict, agent: Optional[dict], baseline: dict,
 
 # ─── Execution ───────────────────────────────────────────────────────────────
 
-def _close_limit(cur: float) -> float:
-    return round(cur * 1.05 + 0.01, 2)
+def _close_limit(trader, occ: str, mark: float) -> tuple[float, str]:
+    """Buy-to-close limit from the live ask (mark fallback) — wheel_runner.btc_limit."""
+    from trading.wheel_runner import btc_limit  # lazy: avoid import cycle
+    return btc_limit(trader, occ, mark)
 
 
 def _poll_order(trader, order_id: str, timeout_s: float, poll_s: float) -> dict:
-    """Poll an order until a terminal status or timeout. Returns the last order
-    dict seen (possibly {} if every fetch failed)."""
-    terminal = {"filled", "canceled", "cancelled", "rejected", "expired",
-                "done_for_day", "replaced"}
-    deadline = time.time() + max(0.0, timeout_s)
-    last: dict = {}
-    while True:
-        try:
-            last = trader._get(f"/v2/orders/{order_id}") or {}
-        except Exception as e:
-            logger.debug(f"[agent] order poll failed for {order_id}: {e}")
-        if (last.get("status") or "").lower() in terminal or time.time() >= deadline:
-            return last
-        time.sleep(poll_s)
+    from trading.wheel_runner import poll_order  # lazy: avoid import cycle
+    return poll_order(trader, order_id, timeout_s=timeout_s, poll_s=poll_s)
+
+
+def _cancel_and_settle(trader, order_id: str, timeout_s: float, poll_s: float) -> dict:
+    from trading.wheel_runner import cancel_and_settle  # lazy: avoid import cycle
+    return cancel_and_settle(trader, order_id, timeout_s=timeout_s, poll_s=poll_s)
+
+
+def _possibly_placed(exc: Exception) -> bool:
+    from trading.wheel_runner import _possibly_placed as pp  # lazy: avoid import cycle
+    return pp(exc)
+
+
+def _client_id(occ: str, side: str, qty: int, limit: float) -> str:
+    from trading.alpaca_executor import option_client_order_id
+    return option_client_order_id(occ, side, qty, limit)
+
+
+def _record_fill(rec: dict, live: dict) -> None:
+    """Copy what the broker says filled onto the close record: its debit is
+    banked from filled_qty × filled_avg_price, and reconcile skips a record
+    already at a terminal status (a cancelled partial fill included)."""
+    if live.get("filled_qty") is not None:
+        rec["filled_qty"] = live.get("filled_qty")
+    if live.get("filled_avg_price"):
+        rec["filled_avg_price"] = live.get("filled_avg_price")
+    if live.get("filled_at"):
+        rec["filled_at"] = live.get("filled_at")
+
+
+def _qty(v) -> int:
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
@@ -671,13 +750,14 @@ def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
         return None
 
     if action == "CLOSE":
-        if pending is not None and pending.has(occ, "buy"):
+        if dry_run and pending is not None and pending.has(occ, "buy"):
             pending.skip_duplicate(occ, "buy", context=f"agent CLOSE [{final['source']}]")
             return None
-        limit = _close_limit(obs["current_premium"])
+        limit, limit_basis = _close_limit(trader, occ, obs["current_premium"])
         rec = {"submitted_at": now, "symbol": occ, "ticker": obs["ticker"],
                "strike": obs["strike"], "expiration": obs["expiration"], "qty": qty,
-               "side": "buy", "limit_price": limit, "entry_premium": obs["entry_premium"],
+               "side": "buy", "limit_price": limit, "limit_basis": limit_basis,
+               "entry_premium": obs["entry_premium"],
                "exit_premium_est": obs["current_premium"], "captured_pct": obs["captured_pct"] * 100,
                "reason": f"agent CLOSE [{final['source']}]: {final.get('rationale','')}"[:300],
                "action": "CLOSE", "dry_run": dry_run}
@@ -685,22 +765,33 @@ def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
             logger.info(f"[agent] DRY close {occ} @ ${limit}")
             return rec
         try:
-            order = trader.submit_option_limit(occ_symbol=occ, qty=qty, side="buy", limit_price=limit)
+            # A close already resting at a stale (lower) limit is cancelled and
+            # re-sent at this one; one resting at least as high is left alone.
+            from trading.wheel_runner import submit_close  # lazy: avoid import cycle
+            order, outcome, sent = submit_close(trader, pending, occ, qty, limit,
+                                                context=f"agent CLOSE [{final['source']}]")
+            if order is None:
+                return None
+            rec["qty"] = sent
             rec["alpaca_order_id"] = order.get("id")
             rec["status"] = order.get("status")
-            if pending is not None:
-                pending.record(occ, "buy", qty)
-            logger.info(f"[agent] CLOSE {occ} qty {qty} @ ${limit}")
+            if outcome == "replaced":
+                rec["replaced_stale_close"] = True
+            logger.info(f"[agent] CLOSE {occ} qty {sent} @ ${limit}")
         except Exception as e:
             logger.error(f"[agent] close {occ} failed: {e}")
-            rec["error"] = str(e)
+            if _possibly_placed(e):                # may be live: reconcile resolves it
+                from trading.wheel_runner import mark_possibly_placed  # lazy: avoid import cycle
+                mark_possibly_placed(rec, e, occ, limit)
+            else:
+                rec["error"] = str(e)
         return rec
 
     if action == "ROLL":
         tgt = final["roll_target"]
         from trading.alpaca_executor import build_occ
         new_occ = build_occ(obs["ticker"], tgt["expiration"], "put", tgt["strike"])
-        close_limit = _close_limit(obs["current_premium"])
+        close_limit, _ = _close_limit(trader, occ, obs["current_premium"])
         open_limit = round(tgt["premium"], 2)
         rec = {"submitted_at": now, "symbol": occ, "ticker": obs["ticker"],
                "strike": obs["strike"], "expiration": obs["expiration"], "qty": qty,
@@ -726,7 +817,16 @@ def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
                 pending.record(occ, "buy", qty)
         except Exception as e:
             logger.error(f"[agent] roll close-leg {occ} failed: {e}")
-            rec["error"] = f"close leg: {e}"
+            if _possibly_placed(e):
+                # It may be live at the broker: no second close this run, and
+                # reconcile looks it up by its client_order_id.
+                if pending is not None:
+                    pending.record(occ, "buy", qty)
+                rec["status"] = "submit_unknown"
+                rec["client_order_id"] = _client_id(occ, "buy", qty, close_limit)
+                rec["submit_error"] = f"close leg: {e}"[:300]
+            else:
+                rec["error"] = f"close leg: {e}"
             return rec  # don't open the new leg if we couldn't close the old one
 
         # Two-phase: only sell the new leg once the close leg actually FILLED —
@@ -738,12 +838,37 @@ def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
         close_status = (live.get("status") or "").lower()
         if close_status:
             rec["status"] = close_status
+        _record_fill(rec, live)
+        open_qty = qty
         if close_status != "filled":
-            rec["roll_open_status"] = "skipped_close_leg_not_filled"
-            logger.warning(f"[agent] roll close-leg {occ} status={close_status or 'unknown'} "
-                           f"after {roll_cfg.get('fill_timeout_s', 10)}s — NOT opening the new "
-                           f"leg; next run's management handles the position")
-            return rec
+            # Abandon the roll — and CANCEL the buy-to-close. Left working, it
+            # filled later with no new leg behind it, turning a thesis-intact
+            # ROLL into a realised loss. The cancel can lose a race with the
+            # fill, so decide from the order as re-read after the cancel.
+            live = _cancel_and_settle(trader, close_order.get("id"),
+                                      timeout_s=float(roll_cfg.get("fill_timeout_s", 10)),
+                                      poll_s=float(roll_cfg.get("fill_poll_s", 2)))
+            close_status = (live.get("status") or "").lower() or close_status
+            rec["status"] = close_status or rec.get("status")
+            _record_fill(rec, live)
+            filled_qty = _qty(live.get("filled_qty"))
+            if close_status == "filled":
+                open_qty = filled_qty or qty
+            elif close_status in ("canceled", "cancelled", "expired") and filled_qty > 0:
+                open_qty = min(filled_qty, qty)       # part bought back: roll that part
+                rec["roll_close_filled_qty"] = open_qty
+            else:
+                cancelled = close_status in ("canceled", "cancelled", "expired")
+                if cancelled and pending is not None:
+                    pending.release(occ, "buy", qty)   # dead: a later close may go this run
+                rec["roll_open_status"] = ("abandoned_close_cancelled" if cancelled
+                                           else "abandoned_cancel_unconfirmed")
+                outcome = ("cancelled" if cancelled else
+                           "cancel UNCONFIRMED (status=" + (close_status or "unknown") + ")")
+                log = logger.warning if cancelled else logger.error
+                log(f"[agent] roll close-leg {occ} not filled after "
+                    f"{roll_cfg.get('fill_timeout_s', 10)}s — roll abandoned, close order {outcome}")
+                return rec
 
         # Re-verify the net-credit guardrail against the ACTUAL close fill price.
         try:
@@ -751,7 +876,8 @@ def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
         except (TypeError, ValueError):
             fill_px = 0.0
         actual_close = fill_px if fill_px > 0 else obs["current_premium"]
-        actual_credit = round(tgt["premium"] - actual_close, 3)
+        # Same measure as find_roll_target: the new leg at its bid.
+        actual_credit = round(tgt.get("bid", tgt["premium"]) - actual_close, 3)
         if actual_credit < float(roll_cfg["min_credit_per_share"]):
             rec["roll_open_status"] = "skipped_credit_guardrail"
             rec["roll_credit_per_share"] = actual_credit
@@ -765,18 +891,41 @@ def execute_decision(final: dict, obs: dict, trader, dry_run: bool,
             pending.skip_duplicate(new_occ, "sell", context="agent ROLL open-leg")
             rec["roll_open_status"] = "skipped_duplicate"
             return rec
+        # The new short put is an OPEN like any other: it goes to state["orders"]
+        # (manage_positions_agentic appends rec["roll_open_order"]), so its
+        # premium is banked once filled. Before, only the close leg was kept —
+        # the roll's debit counted against the basis and its credit never did.
+        open_entry = {"submitted_at": now, "symbol": obs["ticker"], "occ": new_occ,
+                      "strike": float(tgt["strike"]), "expiration": tgt["expiration"],
+                      "qty": open_qty, "limit_price": open_limit, "rating": "roll",
+                      "source": "roll", "rolled_from": occ,
+                      "client_order_id": _client_id(new_occ, "sell", open_qty, open_limit),
+                      "dry_run": False}
         try:
-            open_order = trader.submit_option_limit(occ_symbol=new_occ, qty=qty, side="sell",
+            open_order = trader.submit_option_limit(occ_symbol=new_occ, qty=open_qty, side="sell",
                                                     limit_price=open_limit)
             rec["roll_open_order_id"] = open_order.get("id")
             rec["roll_open_status"] = open_order.get("status")
+            rec["roll_open_qty"] = open_qty
+            open_entry["alpaca_order_id"] = open_order.get("id")
+            open_entry["status"] = open_order.get("status")
+            rec["roll_open_order"] = open_entry
             if pending is not None:
-                pending.record(new_occ, "sell", qty)
-            logger.info(f"[agent] ROLL {occ} → {new_occ} qty {qty} "
+                pending.record(new_occ, "sell", open_qty)
+            logger.info(f"[agent] ROLL {occ} → {new_occ} qty {open_qty} "
                         f"(close ${close_limit} / open ${open_limit})")
         except Exception as e:
             logger.error(f"[agent] roll open-leg {new_occ} failed: {e}")
-            rec["error"] = f"open leg: {e} (CLOSE leg already filled)"
+            if _possibly_placed(e):
+                if pending is not None:
+                    pending.record(new_occ, "sell", open_qty)
+                open_entry["status"] = "submit_unknown"
+                open_entry["submit_error"] = str(e)[:300]
+                rec["roll_open_order"] = open_entry
+            rec["roll_open_client_order_id"] = open_entry["client_order_id"]
+            # Not "error": the close leg DID fill, and an error-marked record
+            # banks nothing — its debit would vanish from the basis.
+            rec["roll_open_error"] = f"open leg: {e} (CLOSE leg already filled)"
         return rec
 
     return None
@@ -801,7 +950,8 @@ def manage_positions_agentic(trader, state: dict, dry_run: bool = False,
     for p in trader.list_positions():
         obs = build_observation(p, regime)
         if obs:
-            observed.append(obs)
+            # Candidate signals go on BEFORE the baseline is computed below.
+            observed.append(attach_candidate_fields(obs, candidates))
 
     # Sort by stress (highest loss_mult first) so the per-run agent-call cap
     # spends budget on the positions that matter most.
@@ -833,7 +983,13 @@ def manage_positions_agentic(trader, state: dict, dry_run: bool = False,
         gray, gz_reasons = in_gray_zone(obs)
 
         agent = None
-        if gray and agent_calls < max_calls:
+        if obs["loss_mult"] >= _ks_mult:
+            # At the kill switch apply_guardrails decides (force-close or the
+            # gated ride) and discards any agent answer, so no LLM call is
+            # spent and the close is not delayed. The ride gate needs the
+            # underlying price, so enrich regardless of the call cap.
+            obs = enrich_observation(obs, opt_client, candidates)
+        elif gray and agent_calls < max_calls:
             obs = enrich_observation(obs, opt_client, candidates)
             gray, gz_reasons = in_gray_zone(obs)  # re-check now that earnings is known
             if gray:
@@ -874,9 +1030,15 @@ def manage_positions_agentic(trader, state: dict, dry_run: bool = False,
         decisions_log.append(audit)
 
         # Feed the agent's read back into the tracked thesis so conviction/status
-        # drift is visible on the next run. Only when the agent actually ran
-        # (boring baseline-only positions don't move the thesis).
-        if agent is not None:
+        # drift is visible on the next run. Only a read the trader would ACT on
+        # moves the thesis: the agent ran, cleared min_confidence, in
+        # full_execute, and this is not a dry run. (A rejected, advisory or
+        # preview read used to be written too — one BROKEN line lifted the
+        # covered-call floor and blocked the kill-switch ride.)
+        write_back = (agent is not None and mode == "full_execute" and not dry_run
+                      and float(agent.get("confidence") or 0.0) >= float(AGENT["min_confidence"]))
+        audit["thesis_written"] = write_back
+        if write_back:
             try:
                 from trading.thesis_store import record_agent_observation
                 _status = agent.get("thesis_status")
@@ -894,8 +1056,11 @@ def manage_positions_agentic(trader, state: dict, dry_run: bool = False,
                 logger.warning(f"[agent] thesis update failed for {obs['ticker']}: {e}")
 
         if record:
+            new_leg = record.pop("roll_open_order", None)
             if not dry_run:
                 state.setdefault("closes", []).append(record)
+                if new_leg:
+                    state.setdefault("orders", []).append(new_leg)
             acted.append(record)
 
     # Keep the audit log bounded.

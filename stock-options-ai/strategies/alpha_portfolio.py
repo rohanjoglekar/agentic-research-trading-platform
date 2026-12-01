@@ -132,6 +132,56 @@ def _apply_sector_cap(weights: dict, sectors: dict, cap: float, iters: int = 8) 
     return w
 
 
+def _enforce_caps(weights: dict, sectors: dict, name_cap: float, sector_cap: float,
+                  iters: int = 50) -> dict:
+    """Final pass: hold every name under `name_cap` and every sector under
+    `sector_cap` WITHOUT re-normalising to 1.
+
+    Excess cut from a name or a sector is re-offered, in proportion, only to names
+    with room under BOTH caps; whatever cannot be placed is left out, and the caller
+    moves that shortfall into the reserve. (Running _cap_and_redistribute here
+    re-normalised to 1 and undid the sector scaling whenever the sector cap was
+    infeasible: two sectors ended at 35.6% of the book each, one at 56%.)"""
+    w = {k: max(0.0, v) for k, v in weights.items()}
+
+    def sector_totals() -> dict:
+        tot: dict = {}
+        for k, v in w.items():
+            s = sectors.get(k, "Unknown")
+            tot[s] = tot.get(s, 0.0) + v
+        return tot
+
+    def clip() -> float:
+        cut = 0.0
+        for k, v in w.items():
+            if v > name_cap:
+                cut += v - name_cap
+                w[k] = name_cap
+        for s, tot in sector_totals().items():
+            if tot > sector_cap:
+                scale = sector_cap / tot
+                for k in w:
+                    if sectors.get(k, "Unknown") == s:
+                        cut += w[k] * (1.0 - scale)
+                        w[k] *= scale
+        return cut
+
+    for _ in range(iters):
+        excess = clip()
+        if excess <= 1e-12:
+            break
+        tot = sector_totals()
+        room = {k: v for k, v in w.items()
+                if v < name_cap - 1e-12 and tot[sectors.get(k, "Unknown")] < sector_cap - 1e-12}
+        base = sum(room.values())
+        if base <= 0:
+            break
+        for k, v in room.items():
+            w[k] += excess * (v / base)
+    clip()                                  # whatever the loop left, the caps hold
+    return w
+
+
 # ─── conviction / reserve / style helpers ─────────────────────────────────────
 
 def research_exit_reason(n: RankedName, cfg: dict) -> Optional[str]:
@@ -373,7 +423,9 @@ def build_target(
         sector_cap_sleeve = min(1.0, sector_cap / sat_frac_total) if sat_frac_total > 0 else 1.0
         capped = _cap_and_redistribute(raw, name_cap_sleeve)
         capped = _apply_sector_cap(capped, sectors, sector_cap_sleeve)
-        capped = _cap_and_redistribute(capped, name_cap_sleeve)  # re-tighten names
+        # Re-tighten names and re-check sectors, without re-normalising: what the
+        # caps hold back becomes the shortfall below and goes to the reserve.
+        capped = _enforce_caps(capped, sectors, name_cap_sleeve, sector_cap_sleeve)
         sat_weights = {sym: w * sat_frac_total for sym, w in capped.items()}
     else:
         book.notes.append("no eligible satellite names — anchor + reserve only this cycle")
@@ -388,14 +440,22 @@ def build_target(
         book.notes.append(f"satellite underfilled by {shortfall*100:.1f}% → reserve/cash")
 
     # ── Core sleeve ─────────────────────────────────────────────────────────────
+    # Each ETF keeps its own share of the core. An unpriced one's share is left
+    # uninvested rather than handed to the other: the runner holds an unpriced ETF
+    # unchanged, so buying its share elsewhere would invest that money twice.
     core_weights: dict = {}
     core_present = {s.upper(): w for s, w in core_etfs.items()
                     if prices.get(s.upper()) and prices[s.upper()] > 0}
-    core_norm = sum(core_present.values()) or 1.0
+    core_norm = sum(core_etfs.values()) or 1.0
     for sym, w in core_present.items():
         core_weights[sym] = core_frac_total * (w / core_norm)
     if not core_present:
         book.notes.append("no core ETF prices available — core sleeve skipped")
+    else:
+        missing = sorted(s.upper() for s in core_etfs if s.upper() not in core_present)
+        if missing:
+            book.notes.append(f"no {', '.join(missing)} price — its core share held as "
+                              "cash this cycle")
 
     # ── Reserve sleeve ──────────────────────────────────────────────────────────
     reserve_weights: dict = {}

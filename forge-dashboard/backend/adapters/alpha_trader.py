@@ -120,9 +120,13 @@ def _proximity(pos: dict, policy: dict) -> dict:
     (rule 1, risk-first) — a fresh lot past its stop is NOT 'protected'. The
     TP/SL/thesis discipline applies ONLY to non-reserved (satellite) names;
     reserved core/reserve ETFs are never sold that way, so they show only the
-    drift-based add signal."""
+    drift-based add signal. A take-profit trim re-arms only once the gain has
+    advanced another full take_profit_pct beyond the last executed trim (the
+    runner's trim watermark), so after a trim the meter measures from there."""
     plpc = (pos.get("unrealized_plpc") or 0.0) / 100.0            # fraction
     tp = policy.get("take_profit_pct") or 0.30
+    wm = pos.get("trim_watermark")
+    wm = float(wm) if isinstance(wm, (int, float)) and not isinstance(wm, bool) else None
     sl = policy.get("stop_loss_pct") or 0.15
     band = policy.get("drift_band") or 0.02
     min_hold = policy.get("sell_min_hold_days") or 5
@@ -140,8 +144,13 @@ def _proximity(pos: dict, policy: dict) -> dict:
 
     cands = []                                                    # (proximity, rule, label)
     if disc and hold_ok and plpc > 0:                            # take-profit IS hold-gated
-        cands.append((min(plpc / tp, 1.0) if tp else 0.0, "take-profit",
-                      f"+{plpc*100:.0f}% toward +{tp*100:.0f}% take-profit"))
+        if wm is None:
+            cands.append((min(plpc / tp, 1.0) if tp else 0.0, "take-profit",
+                          f"+{plpc*100:.0f}% toward +{tp*100:.0f}% take-profit"))
+        else:                                                    # next trim at watermark + tp
+            cands.append((max(0.0, min((plpc - wm) / tp, 1.0)) if tp else 0.0, "take-profit",
+                          f"+{plpc*100:.0f}% toward +{(wm + tp)*100:.0f}% (trimmed at "
+                          f"+{wm*100:.0f}%)"))
     if disc and plpc < 0:                                        # stop-loss is NOT hold-gated
         cands.append((min(-plpc / sl, 1.0) if sl else 0.0, "stop-loss",
                       f"{plpc*100:.0f}% toward −{sl*100:.0f}% stop"))
@@ -176,10 +185,13 @@ def _enrich_positions(state: dict, picks: dict) -> list:
     """Join the runner's rich per-position rows with research (score/tier/DCF) and
     attach the derived buy/sell proximity. Empty until the runner writes `positions`."""
     policy = state.get("policy") or {}
+    store = read_json(config.ALPHA_POSITIONS_PATH, default={}) or {}
     out = []
     for p in (state.get("positions") or []):
         r = picks.get(p.get("symbol")) or {}
+        entry = store.get(str(p.get("symbol") or "").upper()) if isinstance(store, dict) else None
         pos = {**p, "name": r.get("name"), "sector": r.get("sector"),
+               "trim_watermark": (entry or {}).get("trim_watermark") if isinstance(entry, dict) else None,
                "score": r.get("score"), "tier": r.get("tier"),
                "confidence_label": r.get("confidence_label"),
                "dcf_upside_pct": r.get("dcf_upside_pct"),

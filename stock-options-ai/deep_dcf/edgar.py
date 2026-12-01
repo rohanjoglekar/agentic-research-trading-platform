@@ -254,28 +254,52 @@ def ltm_value(facts: dict, tags: tuple, fy_end: str, unit: str = "USD",
             "ytd_days": cur["days"], "tag": fy["tag"]}
 
 
+GP_BUILD = "derived: gross_profit - sga - research_development"
+PRETAX_PROXY = "derived: pretax_income + interest_expense"
+
+
 def _derive_operating_income(out: dict, ends: list) -> None:
-    """Some filers (most large pharma: BMY, BIIB) never tag an operating-income
-    line; their statements go from costs straight to income before tax. For a
-    year with no OperatingIncomeLoss, EBIT is approximated as pre-tax income +
-    interest expense. The proxy still carries non-operating items (investment
-    income, one-off charges), so every derived year is listed in
-    out["derived"] and inputs.py tells the model."""
+    """Some filers never tag an operating-income line. For a year with no
+    OperatingIncomeLoss, EBIT is rebuilt, in this order:
+
+    1. gross profit − SG&A − R&D, where gross profit and SG&A are tagged (NKE).
+       Operating lines only, so this is the cleaner build and it goes first.
+    2. pre-tax income + interest expense, for filers whose statements go from
+       costs straight to income before tax (most large pharma: BMY, BIIB). The
+       proxy still carries non-operating items (investment income, one-off
+       charges).
+
+    Every derived year is listed in out["derived"] by method
+    ("operating_income_from_gross_profit", and "operating_income" for the
+    proxy) and inputs.py tells the model which is which."""
     annual = out["annual"]
-    oi = list(annual.get("operating_income") or [None] * len(ends))
-    pre = annual.get("pretax_income") or [None] * len(ends)
-    intr = annual.get("interest_expense") or [None] * len(ends)
-    derived = []
+    n = len(ends)
+    col = lambda k: list(annual.get(k) or [None] * n)          # noqa: E731
+    oi, gp, sga, rnd, pre, intr = (col(k) for k in ("operating_income", "gross_profit", "sga",
+                                                    "research_development", "pretax_income",
+                                                    "interest_expense"))
+    from_gp, from_pre = [], []
     for i, e in enumerate(ends):
-        if oi[i] is None and pre[i] is not None:
+        if oi[i] is not None:
+            continue
+        if gp[i] is not None and sga[i] is not None:
+            oi[i] = gp[i] - sga[i] - (rnd[i] or 0.0)
+            from_gp.append(e)
+        elif pre[i] is not None:
             oi[i] = pre[i] + (intr[i] or 0.0)
-            derived.append(e)
-    if derived:
-        annual["operating_income"] = oi
-        out["coverage"]["operating_income"] = sum(v is not None for v in oi)
-        out.setdefault("derived", {})["operating_income"] = derived
-        out["tags"]["operating_income"] = sorted(set(out["tags"].get("operating_income", []))
-                                                 | {"derived: pretax_income + interest_expense"})
+            from_pre.append(e)
+    if not (from_gp or from_pre):
+        return
+    annual["operating_income"] = oi
+    out["coverage"]["operating_income"] = sum(v is not None for v in oi)
+    tags = set(out["tags"].get("operating_income", []))
+    if from_gp:
+        out.setdefault("derived", {})["operating_income_from_gross_profit"] = from_gp
+        tags.add(GP_BUILD)
+    if from_pre:
+        out.setdefault("derived", {})["operating_income"] = from_pre
+        tags.add(PRETAX_PROXY)
+    out["tags"]["operating_income"] = sorted(tags)
 
 
 def extract_statements(facts: dict, n_years: int = 5) -> dict:
@@ -336,11 +360,21 @@ def extract_statements(facts: dict, n_years: int = 5) -> dict:
         ltm = ltm_value(facts, FLOW_TAGS[name], last, prefer_larger=name in PREFER_LARGER)
         if ltm:
             out["ltm"][name] = ltm
-    if "operating_income" not in out["ltm"] and "pretax_income" in out["ltm"]:
-        pre, intr = out["ltm"]["pretax_income"], out["ltm"].get("interest_expense")
-        if intr is None or intr.get("through") == pre.get("through"):
-            out["ltm"]["operating_income"] = {
-                **pre, "value": pre["value"] + (intr["value"] if intr else 0.0), "derived": True}
+    if "operating_income" not in out["ltm"]:
+        # the same order as the fiscal years: the gross-profit build first, and
+        # only when every line it needs covers the same twelve months
+        ltm = out["ltm"]
+        gp, sga, rnd = ltm.get("gross_profit"), ltm.get("sga"), ltm.get("research_development")
+        has_rnd = (out["annual"].get("research_development") or [None])[-1] is not None
+        if gp and sga and sga.get("through") == gp.get("through") and (
+                rnd.get("through") == gp.get("through") if rnd else not has_rnd):
+            ltm["operating_income"] = {**gp, "value": gp["value"] - sga["value"] - (rnd["value"] if rnd else 0.0),
+                                       "derived": GP_BUILD}
+        elif "pretax_income" in ltm:
+            pre, intr = ltm["pretax_income"], ltm.get("interest_expense")
+            if intr is None or intr.get("through") == pre.get("through"):
+                ltm["operating_income"] = {
+                    **pre, "value": pre["value"] + (intr["value"] if intr else 0.0), "derived": PRETAX_PROXY}
 
     # Most recent balance sheet of any periodic filing. Anchored on total assets
     # (every balance sheet has it) so one concept with a stray later-dated fact

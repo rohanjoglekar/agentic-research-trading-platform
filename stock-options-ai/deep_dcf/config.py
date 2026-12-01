@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PKG_DIR = Path(__file__).resolve().parent
+# The research tiers the universe scope covers when settings.py does not say;
+# the same as config/settings.py:DEEP_DCF["universe_tiers"] (pass included
+# since 2026-11-26).
+UNIVERSE_TIERS = ("strong", "buy", "watch", "pass")
 SOAI_DIR = PKG_DIR.parent                       # …/stock-options-ai
 FORGE_DIR = SOAI_DIR.parent                     # …/forge
 
@@ -66,7 +70,7 @@ class Settings:
     sec_user_agent: str = "ForgeResearch/1.0 personal-research-tool"
     # ── batch engine ────────────────────────────────────────────────────────
     engine: str = "batch"
-    universe_tiers: tuple = ("strong", "buy", "watch")
+    universe_tiers: tuple = UNIVERSE_TIERS
     batch_window_cap: int = 150
     batch_max_tokens: int = 16000
     batch_effort: str = "medium"
@@ -126,9 +130,6 @@ class Settings:
         caps = {k: float(v) for k, v in self.run_cap_usd.items()}
         return caps.get(model, min(caps.values(), default=5.0))
 
-    def acc(self, key: str) -> float:
-        return float(self.accept[key])
-
     def api_key(self) -> tuple[str, str]:
         """(key, env-var name it came from). A dedicated key wins; otherwise the
         shared one. The key is never logged — log the NAME only."""
@@ -187,7 +188,7 @@ def load() -> Settings:
         accept=dict(D["accept"]),
         sec_user_agent=str(D["sec_user_agent"]),
         engine=engine if engine in ("batch", "agentic") else "batch",
-        universe_tiers=tuple(D.get("universe_tiers") or ("strong", "buy", "watch")),
+        universe_tiers=tuple(D.get("universe_tiers") or UNIVERSE_TIERS),
         batch_window_cap=max(int(B.get("window_cap", 150)), 0),
         batch_max_tokens=min(max(int(B.get("max_tokens", 16000)), 2000), 32000),
         batch_effort=str(B.get("effort", "medium")),

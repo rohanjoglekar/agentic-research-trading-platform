@@ -203,8 +203,13 @@ def run(client, todo: list[dict], store: dict, *, fundamentals: dict, cfg: dict,
             if not tally["spent"] + len(chunk) * bound <= cap + 1e-9:
                 stopped = f"budget for this run (${cap:.2f}) reached after ${tally['spent']:.4f}"
                 break
-            futures = {pool.submit(one, n): n for n in chunk}
-            tally["in_flight"] = len(futures)
+            # Counted BEFORE each submit: a request starts the moment it is
+            # submitted, and an interruption part-way through the chunk must
+            # still find it in the worst case the caller settles at.
+            futures = {}
+            for n in chunk:
+                tally["in_flight"] += 1
+                futures[pool.submit(one, n)] = n
             for fut in as_completed(futures):
                 n = futures[fut]
                 # Money first, then the in-flight count, so an interruption

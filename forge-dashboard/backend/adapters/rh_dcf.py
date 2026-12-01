@@ -91,7 +91,7 @@ def _owner_fcf(fund: dict, exclude_intangible: bool) -> tuple[float | None, str,
     # to count it once; for acquirers also strip the intangible-amort add-back.
     rep = _num(fund.get("free_cashflow"))
     if rep is None:
-        return None, "no FCF inputs", ["data_incomplete"]
+        return None, "no FCF inputs", ["inputs_missing"]
     flags.append("fcf_from_reported")
     adj = rep - sbc - (da_intang if is_acq else 0.0)
     src = (f"reported FCF ${rep/1e9:.2f}B − ${sbc/1e9:.2f}B SBC"
@@ -394,9 +394,17 @@ def dcf_value(fund: dict, last: float | None,
     exclude_intang = archetype == "SERIAL_ACQUIRER" or "ONE_OFF_ACQUIRER" in flags
     fcf0, fcf_src, fcf_flags = _owner_fcf(fund, exclude_intang)
     shares, share_gate = _resolve_shares(fund)
-    data_incomplete = "data_incomplete" in fcf_flags
 
-    if fcf0 is None or fcf0 <= 0:
+    if fcf0 is None:
+        # Not a verdict on the business: the cache holds neither the statement
+        # split (EBIT, D&A, capex) nor a reported free cash flow. Saying "owner
+        # FCF ≤ 0" with a RED gate here graded a data gap as a broken company.
+        return {"available": False, "method": "DCF", "archetype": archetype,
+                "structural_flags": flags, "inputs_missing": True,
+                "reason": ("inputs missing — the fundamentals carry neither EBIT, D&A and capex "
+                           "nor a reported free cash flow"),
+                "owner_fcf_source": fcf_src, "gates": [], "confidence": "N/A"}
+    if fcf0 <= 0:
         return {"available": False, "method": "DCF", "archetype": archetype,
                 "structural_flags": flags,
                 "reason": ("owner free cash flow ≤ 0 (heavy-capex build-out, "
@@ -524,7 +532,7 @@ def dcf_value(fund: dict, last: float | None,
         gates.append(_gate("G10", "YELLOW", "effective tax unavailable — statutory default assumed"))
     elif abs(_norm_tax(fund) - _raw_tax) > 1e-9:
         gates.append(_gate("G10", "YELLOW", "effective tax normalized into 15–28% band"))
-    if data_incomplete or "fcf_from_reported" in fcf_flags:
+    if "fcf_from_reported" in fcf_flags:
         gates.append(_gate("G12", "YELLOW", "owner FCF from reported cash flow "
                      "(statement split unavailable) — treat as screen-grade"))
     recent_ipo = "RECENT_IPO" in flags
@@ -533,9 +541,8 @@ def dcf_value(fund: dict, last: float | None,
                      "record; trailing FCF/growth unreliable, read the reverse-DCF"))
 
     # Serial-acquirer DCFs rest on an organic-growth estimate → widen the band
-    # (never HIGH); data gaps do the same.
-    confidence = _confidence(gates, hard_cap_medium=(data_incomplete
-                             or archetype == "SERIAL_ACQUIRER" or recent_ipo))
+    # (never HIGH); so does a recent IPO.
+    confidence = _confidence(gates, hard_cap_medium=(archetype == "SERIAL_ACQUIRER" or recent_ipo))
 
     caveats = [
         f"Owner FCF ${fcf0/1e9:.2f}B ({fcf_src}), grown {g1*100:.1f}%→{tg*100:.1f}% over "

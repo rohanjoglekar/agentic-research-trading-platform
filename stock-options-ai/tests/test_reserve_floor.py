@@ -109,3 +109,23 @@ if __name__ == "__main__":
             traceback.print_exc()
     print(f"\n{passed}/{len(fns)} passed")
     sys.exit(0 if passed == len(fns) else 1)
+
+
+# ─── the slow release is per trading day, not per run (audit item 14) ───────
+
+def test_release_steps_once_per_trading_day():
+    state = {"cash_floor_pct": 0.20}
+    for run in range(3):                                   # three cron runs, one day
+        res = resolve_floor(state, "calm", CFG, 0.20, today="2026-11-30")
+        state["cash_floor_pct"] = res["floor_pct"]
+        if res.get("released_on"):
+            state["cash_floor_released_on"] = res["released_on"]
+    assert state["cash_floor_pct"] == 0.18
+    res = resolve_floor(state, "calm", CFG, 0.20, today="2026-12-01")
+    assert res["floor_pct"] == 0.16 and res["released_on"] == "2026-12-01"
+
+
+def test_rebuild_is_not_rate_limited():
+    state = {"cash_floor_pct": 0.12, "cash_floor_released_on": "2026-11-30"}
+    res = resolve_floor(state, "extreme", CFG, 0.20, today="2026-11-30")
+    assert res["floor_pct"] == 0.18 and res["released_on"] is None

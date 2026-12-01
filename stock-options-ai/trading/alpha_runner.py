@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import sys
 import time
@@ -55,6 +56,9 @@ DASH_DATA = SOAI_ROOT.parent / "forge-dashboard" / "data" / "robinhood"
 
 # Style shortlists whose members are always eligible satellite candidates.
 _STYLE_SHORTLISTS = ("cheapest", "dcf_upside", "fastest_growth", "top_quality")
+
+# Pause between placing the sells and re-reading cash to fund the buys.
+_SELL_SETTLE_S = 3.0
 
 
 # ─── inputs ─────────────────────────────────────────────────────────────────
@@ -216,16 +220,37 @@ def _ensure_etf_prices(cfg: dict, prices: dict, trader, detail: list | None = No
             prices[s] = float(px)
 
 
+def _fill_held_prices(prices: dict, detail: list) -> list[str]:
+    """Price any HELD name still unpriced from the position's own current_price.
+
+    The satellite analogue of the held-ETF fallback in _ensure_etf_prices: research
+    rows carry `last`, and a held name whose row has none could not be sized, fell
+    out of the book and was liquidated for want of a quote. Returns the symbols it
+    priced."""
+    filled = []
+    for p in detail or []:
+        sym = str(p.get("symbol", "")).upper()
+        cur = p.get("current_price")
+        if sym and not prices.get(sym) and cur:
+            prices[sym] = float(cur)
+            filled.append(sym)
+            logger.warning(f"{sym}: no research price — priced from the held position "
+                           f"(${float(cur):.2f})")
+    return filled
+
+
 # ─── account ────────────────────────────────────────────────────────────────
 
 def get_account(cfg: dict):
-    """Return (equity, {symbol: market_value}, detail, trader_or_None, client_error).
+    """Return (equity, {symbol: market_value}, detail, trader_or_None, client_error, cash).
 
     `detail` is the per-position list (symbol, market_value, avg_entry_price,
     current_price, unrealized_plpc, qty) that the sell-discipline layer needs.
     `client_error` is the exception CLASS NAME when the dedicated client failed to
     construct/auth (so full_execute surfaces a loud downgrade), None otherwise —
-    keys were present but broken is NOT the same as keys absent.
+    keys were present but broken is NOT the same as keys absent. `cash` is the
+    account's cash balance (None when the account did not report one), which caps
+    what the buys may spend: the book is long-only with no leverage.
 
     Uses ONLY the dedicated alpha Alpaca keys (ALPHA_ALPACA_API_KEY/SECRET) so this
     book never collides with the wheel's account. If those keys are absent we run
@@ -236,7 +261,7 @@ def get_account(cfg: dict):
     if not (key and sec):
         logger.warning("No dedicated ALPHA Alpaca keys — virtual book on start_capital "
                        f"${cfg['start_capital']:,.0f} (kept separate from the wheel account).")
-        return float(cfg["start_capital"]), {}, [], None, None
+        return float(cfg["start_capital"]), {}, [], None, None, float(cfg["start_capital"])
     try:
         from trading.alpaca_executor import AlpacaTrader
         base = os.getenv(cfg.get("alpaca_base_env", "ALPHA_ALPACA_BASE_URL")) or "https://paper-api.alpaca.markets"
@@ -284,12 +309,19 @@ def get_account(cfg: dict):
                 "unrealized_plpc": (float(plpc) if plpc not in (None, "") else None),
                 "qty": float(p.get("qty") or 0),
             })
-        return equity, positions, detail, t, None
+        cash = acct.get("cash")
+        try:
+            cash = float(cash) if cash not in (None, "") else None
+        except (TypeError, ValueError):
+            cash = None
+        if cash is None:
+            logger.error("ALPHA account reported no cash balance — no buys this run")
+        return equity, positions, detail, t, None, cash
     except Exception as e:
         logger.error(f"ALPHA Alpaca client unavailable ({type(e).__name__}) — dedicated keys "
                      "are set but the client failed to construct/auth; falling back to the "
                      "virtual book on start_capital. full_execute will be DOWNGRADED.")
-        return float(cfg["start_capital"]), {}, [], None, type(e).__name__
+        return float(cfg["start_capital"]), {}, [], None, type(e).__name__, None
 
 
 def _position_rows(detail: list, book, store: dict, equity: float,
@@ -427,9 +459,22 @@ def apply_sells(book, sells: dict) -> set:
     """Write the sell-discipline decisions into the target book → the exited symbols.
 
     Runs AFTER build_target, so a stop-loss or broken-thesis exit overrides the
-    incumbency band and the minimum-hold lock."""
+    incumbency band and the minimum-hold lock.
+
+    A trim only ever LOWERS the rebuilt target: the result is min(target, trim). A
+    winner that also fell out of the book (target 0) is exited in full rather than
+    half-sold, and its record says so (`sells` is updated in place)."""
     exit_syms: set = set()
     for sym, s in sells.items():
+        if s["action"] == "trim":
+            tgt = min(float(book.dollars.get(sym, 0.0)), float(s.get("target_usd") or 0.0))
+            if tgt <= 0.01:
+                s.update(action="exit", target_usd=0.0,
+                         reason=f"{s['reason']}; out of the target book, exited in full")
+                s.pop("set_trim_watermark", None)
+                s.pop("set_trim_cap_usd", None)
+            else:
+                s["target_usd"] = round(tgt, 2)
         book.dollars[sym] = float(s.get("target_usd") or 0.0)
         if s["action"] == "exit":
             exit_syms.add(sym)
@@ -466,11 +511,14 @@ def diff_orders(book, current: dict, equity: float, cfg: dict,
 
     Symbols in `force` (explicit sell-discipline triggers: stop-loss / thesis /
     DCF-exhausted / trim) BYPASS the drift band — a small position's stop-loss
-    was silently swallowed by the 2% band and never executed.
+    was silently swallowed by the 2% band and never executed. So does any holding
+    whose target is zero: the band is for rebalancing toward a target, and under
+    it a rotated-out position below 2% of equity (the stub a trim leaves) was
+    never sold.
 
     Symbols in `hold` get NO order in either direction unless also in `force`:
-    held anchor/reserve ETFs the run could not price, whose zero target is a
-    pricing artifact rather than a decision."""
+    held names the run could not price, whose zero target is a pricing artifact
+    rather than a decision."""
     drift = float(cfg.get("drift_band", 0.02))
     min_usd = float(cfg.get("min_trade_usd", 50.0))
     orders = []
@@ -482,10 +530,12 @@ def diff_orders(book, current: dict, equity: float, cfg: dict,
         cur = current.get(s, 0.0)
         delta = tgt - cur
         drift_w = abs(delta) / equity if equity else 0.0
-        if s not in force and (abs(delta) < min_usd or drift_w < drift):
+        rotated_out = tgt <= 0.01 and cur > 0
+        if s in force or rotated_out:
+            if abs(delta) < 1.0:
+                continue                  # discipline sell already satisfied
+        elif abs(delta) < min_usd or drift_w < drift:
             continue
-        if s in force and abs(delta) < 1.0:
-            continue                      # discipline sell already satisfied
         orders.append({
             "symbol": s, "side": "buy" if delta > 0 else "sell",
             "notional": round(abs(delta), 2),
@@ -493,6 +543,59 @@ def diff_orders(book, current: dict, equity: float, cfg: dict,
             "drift_pct": round(drift_w * 100, 2),
         })
     return orders
+
+
+def buy_budget(cash: float | None, equity: float, cfg: dict) -> float:
+    """What the buys may spend: cash less the cash_buffer floor, never negative.
+
+    Long-only with no leverage, on what is a margin paper account: buying power
+    would let buys borrow, so cash is the limit. Unknown cash → 0 (fail closed)."""
+    if cash is None:
+        return 0.0
+    floor = float(cfg.get("cash_buffer", 0.01)) * float(equity or 0.0)
+    return max(0.0, float(cash) - floor)
+
+
+def scale_buys(buys: list[dict], budget: float, cfg: dict) -> tuple[list[dict], list[str]]:
+    """Scale buy orders pro rata so their total never exceeds `budget`.
+
+    Returns (buys to place, symbols dropped because the scaled amount fell under
+    min_trade_usd). Amounts are floored to the cent so the sum stays inside the
+    budget; a scaled order carries `scaled_from` (its unscaled notional)."""
+    total = sum(float(o["notional"]) for o in buys)
+    if total <= budget + 0.005:
+        return list(buys), []
+    k = max(0.0, budget) / total if total > 0 else 0.0
+    min_usd = float(cfg.get("min_trade_usd", 50.0))
+    kept, dropped = [], []
+    for o in buys:
+        n = math.floor(float(o["notional"]) * k * 100) / 100
+        if n < min_usd:
+            dropped.append(o["symbol"])
+            continue
+        kept.append({**o, "notional": round(n, 2), "scaled_from": o["notional"]})
+    return kept, dropped
+
+
+def _note_scaling(book, wanted: list, kept: list, dropped: list, cash: float | None,
+                  executed: bool = False) -> None:
+    """Say on the dashboard when the buys were cut to fit the cash."""
+    if not wanted:
+        return
+    if cash is None:
+        msg = "account reported no cash balance — no buys this run"
+        if msg not in book.notes:
+            book.notes.append(msg)
+        return
+    want = sum(float(o["notional"]) for o in wanted)
+    got = sum(float(o["notional"]) for o in kept)
+    if got < want - 0.005:
+        msg = (f"buys scaled to cash ({'placed' if executed else 'planned'}): "
+               f"${got:,.0f} of ${want:,.0f}")
+        if dropped:
+            msg += f"; too small once scaled: {', '.join(dropped)}"
+        book.notes.append(msg)
+        logger.warning(msg)
 
 
 # ─── governor surfacing ────────────────────────────────────────────────────────
@@ -565,8 +668,15 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
                      "(target book still computed, state still written)")
         skipped_reason = f"research_degraded ({degraded})"
 
-    equity, current, detail, trader, client_error = get_account(cfg)
+    equity, current, detail, trader, client_error, cash = get_account(cfg)
+    # Keys set but the account/positions read failed: equity and positions above are
+    # the virtual placeholders, not the account. Nothing derived from them may be
+    # persisted — syncing the store against "no positions" deleted every holding's
+    # first_seen, trim watermark and trim cap, and the history got a point at exactly
+    # start_capital that the governor's drawdown reads as real.
+    account_ok = client_error is None
     _ensure_etf_prices(cfg, prices, trader, detail)
+    _fill_held_prices(prices, detail)
 
     # Safety: never place live (paper) orders without a dedicated alpha account.
     mode_note, downgraded_from = None, None
@@ -599,7 +709,11 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
     store = alpha_positions.load(cfg)
     held_syms = {p["symbol"].upper() for p in detail}
     entry_prices = {p["symbol"].upper(): p.get("avg_entry_price") for p in detail}
-    store = alpha_positions.sync(store, held_syms, research_by_sym, entry_prices, reserved)
+    if account_ok:
+        store = alpha_positions.sync(store, held_syms, research_by_sym, entry_prices, reserved)
+    else:
+        logger.warning("account unavailable — position store, history and order plan "
+                       "left untouched this run")
     sells = decide_sells(detail, research_by_sym, cfg, store, reserved)
 
     # Re-entry cooldown: a name we discipline-exited in the last N days is out of
@@ -629,14 +743,28 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
     # Force sold names out of the target so we exit them (and don't rebuy).
     exit_syms = apply_sells(book, sells)
 
-    # A held anchor/reserve ETF with no price this cycle left the book only because
-    # it couldn't be sized — never trade it on that basis. Satellite names are NOT
-    # held here: for them a zero target is a real rotate-out decision.
-    unpriced = sorted(s for s in reserved if current.get(s) and not prices.get(s))
+    # A held name with no price this cycle (not even the position's own mark) left
+    # the book only because it couldn't be sized — never trade it on that basis.
+    # Explicit discipline sells still go through (diff_orders: force beats hold).
+    unpriced = sorted(s for s in current if current.get(s) and not prices.get(s))
     if unpriced:
         book.notes.append(f"unpriced this cycle, held unchanged: {', '.join(unpriced)}")
         logger.warning(f"no price for held {unpriced} — no orders for them this run")
     orders = diff_orders(book, current, equity, cfg, force=set(sells), hold=set(unpriced))
+    if not account_ok:
+        orders = []                       # no known positions to diff the target against
+        book.notes.append(f"account unavailable ({client_error}) — no order plan, "
+                          "position store and history not updated")
+
+    # Funding: every sell goes out before any buy, and buys never spend more than the
+    # cash on hand plus what the sells raise (less the cash_buffer floor). The plan
+    # assumes the sells fill in full; at execution the cash is re-read after them.
+    sell_orders = [o for o in orders if o["side"] == "sell"]
+    buy_orders = [o for o in orders if o["side"] == "buy"]
+    planned_cash = None if cash is None else cash + sum(o["notional"] for o in sell_orders)
+    planned_buys, dropped = scale_buys(buy_orders, buy_budget(planned_cash, equity, cfg), cfg)
+    _note_scaling(book, buy_orders, planned_buys, dropped, cash)
+    orders = sell_orders + planned_buys
 
     logger.info(
         f"ALPHA [{mode}] equity ${equity:,.0f} · core {book.sleeves['core']*100:.0f}% "
@@ -656,33 +784,55 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
                         "(target book still computed and persisted)")
             skipped_reason = gate
             place_orders = False
-    if place_orders:
-        for o in orders:
-            try:
-                if o["side"] == "sell" and (o["symbol"] in exit_syms or o["target_usd"] <= 0.01):
-                    res = trader.close_position(o["symbol"])     # full liquidation
-                    alpha_positions.record_exit(store, o["symbol"],
-                                                (sells.get(o["symbol"]) or {}).get("reason", "exit"))
-                else:
-                    res = trader.submit_equity_notional(o["symbol"], o["notional"], o["side"])
-                # Commit the trim watermark ONLY now that the order placed, so an
-                # advisory/closed/failed run never silently burns the take-profit.
-                _tw = (sells.get(o["symbol"]) or {}).get("set_trim_watermark")
-                if _tw is not None and o["symbol"] in store:
-                    store[o["symbol"]]["trim_watermark"] = _tw
-                    _cap = (sells.get(o["symbol"]) or {}).get("set_trim_cap_usd")
-                    if _cap is not None:
-                        store[o["symbol"]]["trim_cap_usd"] = float(_cap)
-                        store[o["symbol"]]["trim_cap_at"] = alpha_positions._now()
-                executed.append({**o, "order_id": res.get("id"), "status": res.get("status")})
-                logger.info(f"  {o['side']} {o['symbol']} ${o['notional']:,.0f} → {res.get('status')}")
-            except Exception as e:
-                logger.error(f"  order failed {o['symbol']}: {e}")
-                executed.append({**o, "error": str(e)})
-                order_errors.append({"symbol": o["symbol"],
-                                     "error": f"{type(e).__name__}: {str(e)[:200]}"})
+    def _place(o: dict) -> bool:
+        try:
+            if o["side"] == "sell" and (o["symbol"] in exit_syms or o["target_usd"] <= 0.01):
+                res = trader.close_position(o["symbol"])     # full liquidation
+                alpha_positions.record_exit(store, o["symbol"],
+                                            (sells.get(o["symbol"]) or {}).get("reason", "exit"))
+            else:
+                res = trader.submit_equity_notional(o["symbol"], o["notional"], o["side"])
+            # Commit the trim watermark ONLY now that the order placed, so an
+            # advisory/closed/failed run never silently burns the take-profit.
+            _tw = (sells.get(o["symbol"]) or {}).get("set_trim_watermark")
+            if _tw is not None and o["symbol"] in store:
+                store[o["symbol"]]["trim_watermark"] = _tw
+                _cap = (sells.get(o["symbol"]) or {}).get("set_trim_cap_usd")
+                if _cap is not None:
+                    store[o["symbol"]]["trim_cap_usd"] = float(_cap)
+                    store[o["symbol"]]["trim_cap_at"] = alpha_positions._now()
+            executed.append({**o, "order_id": res.get("id"), "status": res.get("status")})
+            logger.info(f"  {o['side']} {o['symbol']} ${o['notional']:,.0f} → {res.get('status')}")
+            return True
+        except Exception as e:
+            logger.error(f"  order failed {o['symbol']}: {e}")
+            executed.append({**o, "error": str(e)})
+            order_errors.append({"symbol": o["symbol"],
+                                 "error": f"{type(e).__name__}: {str(e)[:200]}"})
+            return False
 
-    alpha_positions.save(cfg, store)
+    if place_orders:
+        raised = sum(o["notional"] for o in sell_orders if _place(o))
+        # Spend only what is actually there. Market sells on the paper account fill
+        # within moments, but an accepted order is not cash: re-read the balance and
+        # take the lower of it and (opening cash + placed sells). If the re-read
+        # fails, no sell proceeds are counted.
+        cash_now = cash
+        if raised > 0 and cash is not None:
+            time.sleep(_SELL_SETTLE_S)
+            try:
+                fresh = trader.account().get("cash")
+                cash_now = min(cash + raised, float(fresh)) if fresh not in (None, "") else cash
+            except Exception as e:  # noqa: BLE001 — fail closed: count no proceeds
+                logger.warning(f"cash re-read after sells failed ({type(e).__name__}) — "
+                               "buys funded from the opening cash only")
+        exec_buys, dropped = scale_buys(buy_orders, buy_budget(cash_now, equity, cfg), cfg)
+        _note_scaling(book, buy_orders, exec_buys, dropped, cash_now, executed=True)
+        for o in exec_buys:
+            _place(o)
+
+    if account_ok:
+        alpha_positions.save(cfg, store)
 
     as_of = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     spy_last = prices.get(str(cfg.get("benchmark", "SPY")).upper()) or _price_cache_last(cfg.get("benchmark", "SPY"))
@@ -701,7 +851,8 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
         "benchmark": cfg.get("benchmark", "SPY"),
         "spy_last": spy_last,
         "equity": round(equity, 2),
-        "start_capital": round(float(cfg["start_capital"]), 2),
+        "cash": (round(cash, 2) if cash is not None else None),   # opening cash: caps the buys
+        "start_capital":round(float(cfg["start_capital"]), 2),
         "sleeves": {k: round(v, 4) for k, v in book.sleeves.items()},
         "reserve": {"symbol": str(cfg.get("reserve_etf", "BIL")).upper(),
                     "weight": round(book.reserve_frac, 4),
@@ -734,13 +885,15 @@ def run(cfg: dict, research_override: str | None = None, force_advisory: bool = 
     out.write_text(json.dumps(state, indent=2))
 
     # Append a perf point so the dashboard can plot equity vs SPY (active return).
+    # Not on a failed account read: that equity is start_capital, not the account.
     hist = out.with_name("alpha_history.jsonl")
-    try:
-        with hist.open("a") as fh:
-            fh.write(json.dumps({"as_of": as_of, "equity": round(equity, 2),
-                                 "spy": spy_last, "mode": mode}) + "\n")
-    except Exception as e:
-        logger.warning(f"could not append alpha history: {e}")
+    if account_ok:
+        try:
+            with hist.open("a") as fh:
+                fh.write(json.dumps({"as_of": as_of, "equity": round(equity, 2),
+                                     "spy": spy_last, "mode": mode}) + "\n")
+        except Exception as e:
+            logger.warning(f"could not append alpha history: {e}")
     logger.info(f"wrote {out}")
     return state
 
